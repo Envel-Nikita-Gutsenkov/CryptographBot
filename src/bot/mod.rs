@@ -1646,18 +1646,14 @@ async fn handle_callback(
                 .await?;
             }
             "trade:ladder" => {
-                let Some(sqlite) = cmc.sqlite() else {
-                    bot.send_message(msg.chat.id, "⚠️ The ladder needs the local database, which isn't available right now.").await?;
-                    return Ok(());
-                };
-                handlers::handle_ladder_cmd(
+                // A callback's `message` is the bot's own message, so its `from`
+                // is the bot — pass the real user from the callback instead.
+                handlers::handle_ladder_menu(
                     bot.clone(),
-                    msg.clone(),
+                    msg.chat.id,
                     store.clone(),
-                    cmc.clone(),
-                    sqlite,
+                    user_id,
                     config.clone(),
-                    String::new(),
                 )
                 .await?;
             }

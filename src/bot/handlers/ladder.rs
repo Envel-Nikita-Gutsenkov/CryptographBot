@@ -404,6 +404,33 @@ pub async fn handle_ladder_cmd(
     Ok(())
 }
 
+/// Show the interactive ladder menu for `user_id`.
+///
+/// Used by the `🪜 Ladder` menu button. A callback-query's `message` was sent by
+/// the **bot**, so its `from` is the bot, not the person who pressed the button.
+/// Deriving the user from that message (as `handle_ladder_cmd` does for the
+/// `/ladder` command) would fail the admin check — hence this entry point takes
+/// the authoritative `user_id` straight from the callback's `from`.
+pub async fn handle_ladder_menu(
+    bot: Bot,
+    chat: ChatId,
+    store: Arc<Store>,
+    user_id: u64,
+    config: Arc<Config>,
+) -> anyhow::Result<()> {
+    if !config.is_admin(user_id) {
+        bot.send_message(chat, "⛔ Unauthorized").await?;
+        return Ok(());
+    }
+    let russian = is_russian(&store, user_id);
+    let (text, kb) = render_menu(&store, user_id, 0.0, &[], russian);
+    bot.send_message(chat, text)
+        .parse_mode(ParseMode::Html)
+        .reply_markup(kb)
+        .await?;
+    Ok(())
+}
+
 // ── menu ────────────────────────────────────────────────────────────────────
 
 fn render_menu(
