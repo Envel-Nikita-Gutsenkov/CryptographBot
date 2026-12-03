@@ -1399,6 +1399,12 @@ async fn main_inner() -> anyhow::Result<()> {
     // Wire the OpenRouter daily budget (300 requests/day free tier) to SQLite.
     crate::crypto::ai::openrouter_budget::OpenRouterBudget::instance().init(Some(sqlite.clone()));
 
+    // Wire the CommandCode monthly budget (request + token caps). Inert until a
+    // `commandcode` model is added to models.json; kept here so an operator only
+    // needs to add the model + COMMANDCODE_API_KEY to switch it on.
+    crate::crypto::ai::commandcode_budget::CommandCodeBudget::instance()
+        .init(Some(sqlite.clone()));
+
     let acl = Arc::new(access::AccessControl::new(config.allowed_admin_ids.clone()));
 
     let cmc = Arc::new(crypto::CryptoClient::new(

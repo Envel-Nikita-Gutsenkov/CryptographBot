@@ -569,6 +569,48 @@ impl DipSniperReport {
         self.buckets.iter().rev().find(|b| b.triggered)
     }
 
+    /// Buckets worth advertising as a bid, shallowest first.
+    ///
+    /// This is a **strategy setting**, not a hard rule: it follows the user's
+    /// `/sniper protect` toggle (`sniper_protect_avg_entry`, default on). When
+    /// the guard is on and the user has an average entry, any bucket whose
+    /// limit sits **above** that average is dropped — filling it would average
+    /// *up*, the exact move `/dip` forbids ("don't average up above your
+    /// average"). With the guard off, the full ladder is shown unchanged.
+    ///
+    /// If the guard is on but every bucket is above the average (a modest
+    /// profit, price only a few percent above cost), the full list is returned
+    /// and callers add a caveat, because holding *any* of those bids means
+    /// averaging up.
+    fn bid_buckets(&self) -> Vec<&SniperBucket> {
+        if self.protect_avg_entry {
+            if let Some(a) = self.avg_entry.filter(|a| a.is_finite() && *a > 0.0) {
+                let below: Vec<&SniperBucket> = self
+                    .buckets
+                    .iter()
+                    .filter(|b| b.limit_price <= a * 1.0001)
+                    .collect();
+                if !below.is_empty() {
+                    return below;
+                }
+            }
+        }
+        self.buckets.iter().collect()
+    }
+
+    /// True when the guard is on, the user has an average entry, and every
+    /// bucket limit sits above it — i.e. every listed bid would dilute (raise)
+    /// the average. Always false when the guard is off.
+    fn all_bids_above_avg(&self) -> bool {
+        if !self.protect_avg_entry {
+            return false;
+        }
+        self.avg_entry
+            .filter(|a| a.is_finite() && *a > 0.0)
+            .map(|a| self.buckets.iter().all(|b| b.limit_price > a * 1.0001))
+            .unwrap_or(false)
+    }
+
     /// One actionable sentence derived only from the numbers in this report.
     pub fn verdict(&self, russian: bool) -> String {
         let body = self.verdict_body(russian);
@@ -581,6 +623,33 @@ impl DipSniperReport {
 
     fn verdict_body(&self, russian: bool) -> String {
         let dec = price_decimals(self.price);
+        // Bid selection honours the user's /sniper protect strategy setting:
+        // when on, above-average bids are filtered out (see `bid_buckets`).
+        let bids = self.bid_buckets();
+        let b1 = bids
+            .first()
+            .copied()
+            .or_else(|| self.buckets.first())
+            .expect("report always has buckets");
+        // Appended when every bucket would average up, so "keep the bid at X"
+        // is never read as an endorsement of averaging up.
+        let up_caveat = |russian: bool| -> String {
+            if !self.all_bids_above_avg() {
+                return String::new();
+            }
+            let a = self.avg_entry.unwrap_or(0.0);
+            if russian {
+                format!(
+                    " (все вёдра выше средней {} — это усреднение вверх, дроби мельче)",
+                    fmt_money(a, dec)
+                )
+            } else {
+                format!(
+                    " (all buckets sit above your average {} — that would average up; size smaller)",
+                    fmt_money(a, dec)
+                )
+            }
+        };
         if let Some(b) = self.triggered_bucket() {
             return if russian {
                 format!(
@@ -610,16 +679,17 @@ impl DipSniperReport {
             .map(|d| d.read == DerivativesRead::ShortsPiling)
             .unwrap_or(false)
         {
-            let b1 = &self.buckets[0];
             return if russian {
                 format!(
-                    "Падение идёт на новых шортах — это ещё не дно. Не лови нож, держи лимитку {}.",
-                    fmt_money(b1.limit_price, dec)
+                    "Падение идёт на новых шортах — это ещё не дно. Не лови нож, держи лимитку {}.{}",
+                    fmt_money(b1.limit_price, dec),
+                    up_caveat(true)
                 )
             } else {
                 format!(
-                    "The drop is driven by fresh shorts — not the bottom yet. Don't catch the knife, keep the bid at {}.",
-                    fmt_money(b1.limit_price, dec)
+                    "The drop is driven by fresh shorts — not the bottom yet. Don't catch the knife, keep the bid at {}.{}",
+                    fmt_money(b1.limit_price, dec),
+                    up_caveat(false)
                 )
             };
         }
@@ -635,39 +705,41 @@ impl DipSniperReport {
         match self.avg_entry {
             Some(avg) if self.price > avg * (1.0 + GUARD_PROFIT) => {
                 let dist = (self.price / avg - 1.0) * 100.0;
-                let b1 = &self.buckets[0];
-                let b2 = &self.buckets[1];
+                let b2 = bids.get(1).copied().unwrap_or(b1);
                 if russian {
                     format!(
-                        "Цена высоко ({:+.0}% к средней). Копим кэш, держим лимитки {} и {}.",
+                        "Цена высоко ({:+.0}% к средней). Копим кэш, держим лимитки {} и {}.{}",
                         dist,
                         fmt_money(b1.limit_price, dec),
-                        fmt_money(b2.limit_price, dec)
+                        fmt_money(b2.limit_price, dec),
+                        up_caveat(true)
                     )
                 } else {
                     format!(
-                        "Price is high ({:+.0}% vs average). Keep the cash parked, hold bids at {} and {}.",
+                        "Price is high ({:+.0}% vs average). Keep the cash parked, hold bids at {} and {}.{}",
                         dist,
                         fmt_money(b1.limit_price, dec),
-                        fmt_money(b2.limit_price, dec)
+                        fmt_money(b2.limit_price, dec),
+                        up_caveat(false)
                     )
                 }
             }
             _ => {
-                let b1 = &self.buckets[0];
                 if russian {
                     format!(
-                        "Спокойно: ждём первое ведро на {} (шанс задеть за {}д ≈ {:.0}%).",
+                        "Спокойно: ждём первое ведро на {} (шанс задеть за {}д ≈ {:.0}%).{}",
                         fmt_money(b1.limit_price, dec),
                         TRAP_HORIZON_DAYS,
-                        b1.prob_touch * 100.0
+                        b1.prob_touch * 100.0,
+                        up_caveat(true)
                     )
                 } else {
                     format!(
-                        "Steady: first bucket at {} (touch chance over {}d ≈ {:.0}%).",
+                        "Steady: first bucket at {} (touch chance over {}d ≈ {:.0}%).{}",
                         fmt_money(b1.limit_price, dec),
                         TRAP_HORIZON_DAYS,
-                        b1.prob_touch * 100.0
+                        b1.prob_touch * 100.0,
+                        up_caveat(false)
                     )
                 }
             }
@@ -1072,6 +1144,43 @@ mod tests {
         assert!(r.guard_active);
         assert!((r.buckets[0].weight - 0.10).abs() < 1e-9);
         assert!((r.buckets[2].weight - 0.55).abs() < 1e-9);
+    }
+
+    #[test]
+    fn protect_bids_only_at_or_below_average_when_configured() {
+        let history = series(400, 100.0, 0.05);
+        let f = forecast_for(&history);
+        // No average → the full ladder is offered.
+        let full = sniper_report(&f, &history, None, None, None, 0.0, 1000.0, true);
+        let b1 = full.buckets[0].limit_price;
+        let b2 = full.buckets[1].limit_price;
+        // Put the average between bucket 1 and 2: only buckets 2 and 3 are at/below it.
+        let avg = (b1 + b2) / 2.0;
+
+        // Strategy ON → above-average bucket 1 is filtered out of the verdict bids.
+        let r = sniper_report(&f, &history, None, None, Some(avg), 1.0, 1000.0, true);
+        let bids = r.bid_buckets();
+        assert!(bids.iter().all(|b| b.limit_price <= avg * 1.0001));
+        assert_eq!(bids.first().unwrap().index, full.buckets[1].index);
+        assert!(!r.all_bids_above_avg());
+
+        // Strategy OFF → the full ladder is shown regardless of the average.
+        let r_off = sniper_report(&f, &history, None, None, Some(avg), 1.0, 1000.0, false);
+        assert_eq!(r_off.bid_buckets().len(), 3);
+
+        // Average below every bucket → a "would average up" caveat is appended.
+        let deepest = full
+            .buckets
+            .iter()
+            .map(|b| b.limit_price)
+            .fold(f64::INFINITY, f64::min);
+        let r_up = sniper_report(&f, &history, None, None, Some(deepest * 0.9), 1.0, 1000.0, true);
+        assert!(r_up.all_bids_above_avg());
+        assert!(
+            r_up.verdict(false).contains("average up"),
+            "verdict = {}",
+            r_up.verdict(false)
+        );
     }
 
     #[test]

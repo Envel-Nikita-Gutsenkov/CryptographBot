@@ -21,6 +21,7 @@ pub enum Provider {
     HuggingFace,
     Cloudflare,
     DeepSeek,
+    CommandCode,
 }
 
 impl std::str::FromStr for Provider {
@@ -37,6 +38,7 @@ impl std::str::FromStr for Provider {
             "huggingface" | "hf" => Ok(Provider::HuggingFace),
             "cloudflare" | "cf" => Ok(Provider::Cloudflare),
             "deepseek" | "ds" => Ok(Provider::DeepSeek),
+            "commandcode" | "cc" => Ok(Provider::CommandCode),
             _ => Err(()),
         }
     }
@@ -347,6 +349,7 @@ async fn dispatch_provider_call(
         Provider::HuggingFace => call_huggingface_model(client, info.id.as_str(), prompt).await,
         Provider::Cloudflare => call_cloudflare_model(client, info.id.as_str(), prompt).await,
         Provider::DeepSeek => call_deepseek_model(info.id.as_str(), prompt).await,
+        Provider::CommandCode => call_commandcode_model(info.id.as_str(), prompt).await,
     }
 }
 
@@ -1048,6 +1051,62 @@ async fn call_deepseek_model(model: &str, prompt: &str) -> anyhow::Result<String
         .as_str()
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow::anyhow!("Failed to parse DeepSeek response for {model}"))
+}
+
+/// CommandCode provider (OpenAI-compatible chat completions).
+///
+/// Not active yet: no model in `models.json` points at `commandcode`, so this
+/// is only reached once the operator wires one up (set `COMMANDCODE_API_KEY`,
+/// and `COMMANDCODE_BASE_URL` if the endpoint differs from the default). The
+/// monthly request **and** token caps are enforced by [`CommandCodeBudget`] so
+/// enabling it can never run away with money.
+async fn call_commandcode_model(model: &str, prompt: &str) -> anyhow::Result<String> {
+    let key = std::env::var("COMMANDCODE_API_KEY").unwrap_or_default();
+    if key.is_empty() {
+        return Err(anyhow::anyhow!("COMMANDCODE_API_KEY not configured"));
+    }
+    let base = std::env::var("COMMANDCODE_BASE_URL")
+        .unwrap_or_else(|_| "https://api.commandcode.ai/v1".to_string());
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+
+    let budget = super::commandcode_budget::CommandCodeBudget::instance();
+    let reserved = budget
+        .reserve(prompt)
+        .map_err(|e| anyhow::anyhow!("CommandCode budget: {}", e))?;
+
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 8192,
+    });
+    let resp = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .use_rustls_tls()
+        .build()?
+        .post(&url)
+        .header("Authorization", format!("Bearer {key}"))
+        .json(&body)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "CommandCode {model} HTTP {status}: {}",
+            truncate_error_body(&body)
+        ));
+    }
+    let json = resp.json::<serde_json::Value>().await?;
+    let used = json["usage"]["total_tokens"]
+        .as_i64()
+        .unwrap_or_else(|| (prompt.len() as i64 / 4).max(1));
+    budget.settle(reserved, used.max(1));
+    budget.record_daily(model, used.max(1));
+
+    json["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("Failed to parse CommandCode response for {model}"))
 }
 
 pub async fn call_any_model_with_search(

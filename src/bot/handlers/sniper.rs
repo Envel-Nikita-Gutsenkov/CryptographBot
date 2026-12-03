@@ -124,7 +124,7 @@ fn cash_line(store: &Store, user_id: u64, russian: bool) -> String {
     if russian {
         format!(
             "🩸 <b>Dip Sniper</b>\n\nКэш: <b>${:.0}</b>\nЗащита средней: <b>{}</b>\nУведомления: <b>{}</b>\n\n\
-             /sniper cash 1000 — задать кэш\n/sniper protect on|off — защита средней\n\
+             /sniper cash 1000 — задать кэш\n/sniper protect on|off — защита средней (биды не выше средней)\n\
              /sniper alerts on|off — уведомления\n/sniper BTC — отчёт по монете",
             cash,
             if protect { "вкл" } else { "выкл" },
@@ -133,7 +133,7 @@ fn cash_line(store: &Store, user_id: u64, russian: bool) -> String {
     } else {
         format!(
             "🩸 <b>Dip Sniper</b>\n\nCash: <b>${:.0}</b>\nAvg-entry guard: <b>{}</b>\nAlerts: <b>{}</b>\n\n\
-             /sniper cash 1000 — set the cash pool\n/sniper protect on|off — avg-entry guard\n\
+             /sniper cash 1000 — set the cash pool\n/sniper protect on|off — avg-entry guard (bids never above your average)\n\
              /sniper alerts on|off — notifications\n/sniper BTC — report for one coin",
             cash,
             if protect { "on" } else { "off" },

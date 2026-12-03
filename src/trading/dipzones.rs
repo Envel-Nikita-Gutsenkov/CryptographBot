@@ -98,7 +98,7 @@ impl DipVerdict {
 
     pub fn label(&self) -> &'static str {
         match self {
-            DipVerdict::BuyNow => "BUY NOW",
+            DipVerdict::BuyNow => "START TRANCHE",
             DipVerdict::ScaleIn { .. } => "SCALE IN",
             DipVerdict::Wait { .. } => "WAIT",
             DipVerdict::AboveAverage { .. } => "HOLD — ABOVE AVERAGE",
@@ -128,8 +128,13 @@ impl DipReport {
             .map(money)
             .unwrap_or_else(|| "unknown (run /add for entry-relative advice)".to_string());
         match &self.verdict {
+            // Even at a clear entry the diffusion model has *no directional edge*
+            // (see /forecast), so never tell the user to spend everything now:
+            // start the tranche, keep dry powder for a capitulation wick. This is
+            // what keeps /dip from shouting "buy all now" while /sniper warns
+            // "don't catch the knife".
             DipVerdict::BuyNow => format!(
-                "Action: this is the entry vs your average {avg_txt} — execute your planned tranche now, don't wait for a deeper level."
+                "Action: this is the entry vs your average {avg_txt} — start your planned tranche now and keep the rest as dry powder in case a deeper wick prints."
             ),
             DipVerdict::ScaleIn { now_pct, zone_price } => {
                 // A limit bid only makes sense at a genuine dip. If the named level
@@ -801,7 +806,7 @@ fn decide(
             return (
                 DipVerdict::BuyNow,
                 format!(
-                    "spot is sitting at {zone_desc} and is {:+.1}% vs your average; the next real dip {} is only P(7d) {} — buy now",
+                    "spot is sitting at {zone_desc} and is {:+.1}% vs your average; the next real dip {} is only P(7d) {} — a solid entry to start your tranche",
                     avg_entry.map(|a| (price / a - 1.0) * 100.0).unwrap_or(0.0),
                     level_desc(near),
                     p7_text(near)
@@ -822,7 +827,7 @@ fn decide(
                     p7_text(b)
                 ),
                 None => format!(
-                    "spot is sitting at {zone_desc}; every level below spot is within the 5% noise band — split the buy now (no average entry configured)"
+                    "spot is sitting at {zone_desc}; every level below spot is within the 5% noise band — split the purchase here (no average entry configured)"
                 ),
             },
         );
@@ -909,7 +914,7 @@ fn decide(
         return (
             DipVerdict::BuyNow,
             format!(
-                "spot is {:+.1}% below your average {} and every level below spot is a sub-5% wiggle — buy now",
+                "spot is {:+.1}% below your average {} and every level below spot is a sub-5% wiggle — start your tranche here",
                 avg_entry.map(|a| (price / a - 1.0) * 100.0).unwrap_or(0.0),
                 avg_entry.map(money).unwrap_or_default()
             ),

@@ -58,8 +58,11 @@ pub struct UserSettings {
     /// left-tail anomaly. One pool shared across symbols.
     #[serde(default)]
     pub sniper_cash_usdt: f64,
-    /// Warn when a bucket fill would raise the average entry by >10% while the
-    /// position is already in strong profit.
+    /// Average-entry guard. When on (default): (a) warn when a bucket fill
+    /// would raise the average entry by >10% while the position is in strong
+    /// profit, and (b) never advertise a bid *above* your average — above-cost
+    /// bids are filtered out of the sniper verdict so it can't disagree with
+    /// `/dip`'s "don't average up" rule. Toggle with `/sniper protect on|off`.
     #[serde(default = "default_true")]
     pub sniper_protect_avg_entry: bool,
     /// Daily bucket/capitulation pings for the sniper.
