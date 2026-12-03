@@ -8,7 +8,9 @@
   <a href="#the-engine-deterministic-math-no-model-calls"><img src="https://img.shields.io/badge/Architecture-Rust-f74c00?style=for-the-badge&logo=rust&logoColor=white" alt="Rust"></a>
   <a href="#the-engine-deterministic-math-no-model-calls"><img src="https://img.shields.io/badge/Engine-deterministic%20math-2ea44f?style=for-the-badge" alt="Deterministic engine"></a>
   <a href="#market-data"><img src="https://img.shields.io/badge/Data-16%20quote%20sources-4b32c3?style=for-the-badge" alt="16 quote sources"></a>
-  <a href="#highlights"><img src="https://img.shields.io/badge/Tests-437%2B-brightgreen?style=for-the-badge" alt="Tests"></a>
+  <a href="#highlights"><img src="https://img.shields.io/badge/Tests-1%2C300%2B-brightgreen?style=for-the-badge" alt="Tests"></a>
+  <a href="#commands"><img src="https://img.shields.io/badge/Commands-50%2B-6f42c1?style=for-the-badge" alt="Commands"></a>
+  <a href="#market-data"><img src="https://img.shields.io/badge/AI%20providers-11-d73a49?style=for-the-badge" alt="AI providers"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPLv3-blue?style=for-the-badge" alt="License"></a>
 </p>
 
@@ -69,6 +71,27 @@ graph TD
 
 ---
 
+## Scale at a glance
+
+Cryptograph is not a single-command toy — it is a compact platform. A rough map
+of what is wired in:
+
+| Dimension | Count | What it means |
+|---|---|---|
+| **Telegram commands** | **50+** | Market, portfolio, analysis, proactive, trading and admin — plus free-text questions and dozens of inline-keyboard actions |
+| **Deterministic models** | 8 | Forecast cone, dip zones, sniper ladder, bottom radar, regime, calibration, ladder planner, security scanner |
+| **Quote providers** | 16 | Independent price feeds merged into one median consensus |
+| **AI providers** | 11 | Free-tier LLM pool, health-ranked and budget-capped (see [AI pipeline](#ai-pipeline)) |
+| **News sources** | 20 | RSS feeds, deduplicated and AI-summarized per symbol |
+| **Background workers** | 13 | Supervised loops: alerts, goals, wallets, news, signals, macro, market intel, dip, model ranking, price prefetch, maintenance — each auto-restarted on failure |
+| **Tests** | 1,300+ | Unit + integration suites across the library and binary |
+
+Every command below is a first-class entry point, not a hidden flag: the same
+engine that powers `/forecast` also feeds `/dip`, `/sniper`, `/bottom` and
+`/ladder`, so the numbers stay consistent across the whole toolkit.
+
+---
+
 ## Highlights
 
 | Area | What you get |
@@ -79,7 +102,7 @@ graph TD
 | **Forecasting** | `/forecast` — a 1/3/5/7/14/30/90/180-day cone with walk-forward accuracy reporting; `/forecast verify` for the full backtest |
 | **Buy-the-dip toolkit** | `/dip` zones, `/sniper` tail-risk accumulation ladder, `/bottom` "is this the bottom" radar |
 | **Proactivity** | `/goal`, `/memo` and `/plan` — the AI watches conditions and speaks only when they fit |
-| **News** | 14 RSS feeds, deduplicated and AI-summarized per symbol, with a security-incident scanner |
+| **News** | 20 RSS feeds, deduplicated and AI-summarized per symbol, with a security-incident scanner |
 | **Trading** | Win-Win Accumulator engine (sim + live), backtests, strategy training, commander mode |
 | **Reliability** | Model health tracking, quota circuit breakers, supervised workers, self-migrating schema |
 
@@ -279,7 +302,10 @@ Topics are deduplicated per incident, so one event produces one message.
 
 ## Commands
 
-Full reference with examples: **[docs/commands.md](docs/commands.md)**.
+**~50 Telegram commands**, grouped below by job — plus free-text questions, a
+rich set of inline-keyboard actions (`dip:`, `snp:`, `fc:`, `btm:`, `ana:`,
+`lad:`, `setting:`, …) and a matching CLI for every model. Full reference with
+examples: **[docs/commands.md](docs/commands.md)**.
 
 ### Market
 
@@ -320,6 +346,10 @@ Full reference with examples: **[docs/commands.md](docs/commands.md)**.
 | `/dip [SYMS]` | Dip zones, first-passage touch probabilities, buy/split/wait verdict |
 | `/sniper [SYMS]` | Tail-risk accumulation: cash pool, three left-tail buckets, capitulation score |
 | `/bottom [SYMS]` | Bottom radar: 0–100 score and a concrete level to buy at |
+| `/ladder [SYMS] [BUDGET]` | Multi-coin limit-order ("trap") planner with touch odds and blended average |
+| `/analyze [SYMS]` | One-shot technical read (SMA/RSI/volatility, deterministic) |
+| `/long [SYM]` | Long-horizon multi-year view |
+| `/decide [SYM]` | BUY / HOLD / WAIT synthesis across the models |
 
 ### Proactive & system
 
@@ -335,6 +365,10 @@ Full reference with examples: **[docs/commands.md](docs/commands.md)**.
 | `/ver` | Build version and git hash |
 | `/backup`, `/restore` | Versioned JSON backup and restore |
 | `/allow`, `/revoke`, `/acl`, `/reset` | Admin access control and cache reset |
+| `/journal` | Trade/decision journal — record and review what you did and why |
+| `/stats` | Usage and engine statistics |
+| `/learn` | Interactive walkthrough of the models and how to read them |
+| `/cancel` | Abort any multi-step wizard |
 
 ---
 
@@ -471,8 +505,14 @@ cryptograph wipe-knowledge                 # reset caches, keep users/goals/memo
   treat them as sensitive.
 - Secrets live only in `.env`, which is gitignored. The session key is generated
   per process; there is no master key to store.
-- Access is restricted to `ALLOWED_ADMIN_IDS`, with `/allow`, `/revoke` and
-  `/acl` for runtime management.
+- Access is restricted to `ALLOWED_ADMIN_IDS` (required at startup — the bot
+  refuses to boot without it, so it can never fail *open*). Every inbound
+  update — command, button, free text, document — passes a single ACL gate
+  before dispatch; anyone not on the list is dropped silently and logged as
+  `REJECTED by ACL`. `/allow`, `/revoke` and `/acl` manage runtime grants and
+  are admin-only; runtime grants are in-memory and do not survive a restart.
+- Data is **per-user keyed**: portfolios live in a `user_id → Portfolio` map, so
+  a second (approved) user can only ever see their own records, never yours.
 
 ---
 
