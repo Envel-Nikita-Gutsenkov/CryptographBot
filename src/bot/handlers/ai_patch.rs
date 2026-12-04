@@ -343,6 +343,18 @@ fn apply_patch(portfolio: &mut Portfolio, patch: &PortfolioPatch) {
     }
 }
 
+/// Pull the first JSON object out of a model reply that may be wrapped in prose
+/// or ```json fences. Falls back to the trimmed input when no braces are found.
+fn extract_json_object(s: &str) -> &str {
+    let start = s.find('{').unwrap_or(0);
+    let end = s.rfind('}').map(|i| i + 1).unwrap_or(s.len());
+    if start < end {
+        &s[start..end]
+    } else {
+        s.trim()
+    }
+}
+
 pub async fn handle_patch_cmd(
     bot: Bot,
     msg: Message,
@@ -443,33 +455,40 @@ pub async fn handle_patch_cmd(
             Err(_) => draft.clone(), // fallback to Writer draft if Critic fails
         };
 
-        // Extract the JSON object reliably by finding the first '{' and last '}'
-        let start_idx = validated.find('{').unwrap_or(0);
-        let end_idx = validated
-            .rfind('}')
-            .map(|i| i + 1)
-            .unwrap_or(validated.len());
-        let clean = if start_idx < end_idx {
-            &validated[start_idx..end_idx]
-        } else {
-            validated.trim()
-        };
+        // Extract the JSON object reliably (the model may wrap it in prose/markdown).
+        let clean = extract_json_object(&validated);
 
         // Try to parse the critic's response to check if approved
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) {
             let is_approved = v["approved"].as_bool().unwrap_or(true);
             if is_approved {
-                // Try to get improved_text, or just use the whole draft if it's not the critic format
-                if let Some(imp) = v.get("improved_text") {
+                // Critic approved (or returned a bare patch). Extract the inner
+                // patch object from `improved_text` when present.
+                let candidate = if let Some(imp) = v.get("improved_text") {
                     if imp.is_string() {
-                        final_patch = imp.as_str().unwrap_or("{}").to_string();
+                        imp.as_str().unwrap_or("{}").to_string()
                     } else {
-                        final_patch =
-                            serde_json::to_string(imp).unwrap_or_else(|_| "{}".to_string());
+                        serde_json::to_string(imp).unwrap_or_else(|_| "{}".to_string())
                     }
                 } else {
-                    final_patch = clean.to_string();
+                    clean.to_string()
+                };
+                // Guard against an "approved" but empty/no-op result: the model
+                // (or a fail-open critic) occasionally returns `{}` on a request
+                // that clearly implies changes. Treating that as final is why
+                // identical /patch calls sometimes reported "nothing to change"
+                // and sometimes worked. Retry instead of accepting emptiness.
+                let parsed: PortfolioPatch =
+                    serde_json::from_str(extract_json_object(&candidate)).unwrap_or_default();
+                if parsed.is_empty() {
+                    last_error = "The patch you returned contains no changes. The request \
+                        clearly implies adding or editing positions - return the actual \
+                        add_purchases / adjust_holdings / modify_purchases, not an empty object."
+                        .to_string();
+                    tracing::info!("Patch attempt {} approved but empty; retrying", attempt);
+                    continue;
                 }
+                final_patch = candidate;
                 approved = true;
                 break;
             } else {
@@ -494,17 +513,8 @@ pub async fn handle_patch_cmd(
         final_patch = draft;
     }
 
-    // Extract the final JSON object one last time in case the fallback draft has markdown
-    let start_idx = final_patch.find('{').unwrap_or(0);
-    let end_idx = final_patch
-        .rfind('}')
-        .map(|i| i + 1)
-        .unwrap_or(final_patch.len());
-    let clean = if start_idx < end_idx {
-        &final_patch[start_idx..end_idx]
-    } else {
-        final_patch.trim()
-    };
+    // Extract the final JSON object one last time in case the fallback draft has markdown.
+    let clean = extract_json_object(&final_patch);
 
     let mut patch: PortfolioPatch = match serde_json::from_str::<serde_json::Value>(clean) {
         Ok(v) => {
@@ -540,19 +550,21 @@ pub async fn handle_patch_cmd(
 
     if patch.is_empty() {
         let _ = bot.delete_message(msg.chat.id, loading.id).await;
-        let extra = if dropped > 0 {
-            "\n\n⚠️ Some records were rejected: unknown/zero ticker, amount or USD cost.\nIf you converted from another currency, state the rate (e.g. <code>1$ = 3 BYN</code>) so the cost can be filled in."
-        } else {
-            ""
-        };
-        bot.send_message(
-            msg.chat.id,
-            format!("ℹ️ AI found nothing valid to change.{}\n\n<i>\"{}\"</i>", extra,
-                html_escape(&patch.description)
-            ),
-        )
-        .parse_mode(ParseMode::Html)
-        .await?;
+        let mut body = String::from(
+            "ℹ️ Couldn't extract any portfolio changes from that request. \
+             The model occasionally returns an empty answer - please send it again.",
+        );
+        if dropped > 0 {
+            body.push_str(
+                "\n\n⚠️ Some records were rejected: unknown/zero ticker, amount or USD cost.\nIf you converted from another currency, state the rate (e.g. <code>1$ = 3 BYN</code>) so the cost can be filled in.",
+            );
+        }
+        if !patch.description.trim().is_empty() {
+            body.push_str(&format!("\n\n<i>{}</i>", html_escape(&patch.description)));
+        }
+        bot.send_message(msg.chat.id, body)
+            .parse_mode(ParseMode::Html)
+            .await?;
         return Ok(());
     }
 
@@ -710,6 +722,16 @@ mod tests {
     }
 
     #[test]
+    fn extract_json_object_pulls_object_from_wrapped_text() {
+        assert_eq!(
+            extract_json_object("Sure!\n```json\n{\"a\":1}\n```\nthanks"),
+            "{\"a\":1}"
+        );
+        assert_eq!(extract_json_object("  {}  "), "{}");
+        assert_eq!(extract_json_object(""), "");
+    }
+
+    #[test]
     fn apply_patch_add_increments_holding_and_records_purchase() {
         let mut p = Portfolio::default();
         let patch = PortfolioPatch {
@@ -760,6 +782,7 @@ mod tests {
         let corrections: usize = p.holdings.iter().map(|h| h.corrections.len()).sum();
         assert_eq!(corrections, 0);
     }
+
 
     #[test]
     fn apply_patch_adjust_only_overwrites_holding() {
