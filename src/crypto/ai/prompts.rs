@@ -216,6 +216,14 @@ pub fn build_patch_critic_prompt(
     )
 }
 
+/// Separates the ground-truth market CORE (portfolio P&L + live quotes +
+/// global metrics + strategy guidance) from the SUPPLEMENTARY local-memory
+/// context (trajectory / chart / trained strategy / seasonality / locality /
+/// regime). `build_ask_prompt` drops everything after this marker first when the
+/// prompt exceeds the provider window, so live prices are never truncated away.
+pub const SUPPLEMENTARY_MARKER: &str =
+    "\n\n=== SUPPLEMENTARY LOCAL CONTEXT (trimmed first under token pressure) ===\n";
+
 pub fn build_ask_prompt(
     question: &str,
     portfolio_context: &str,
@@ -273,9 +281,31 @@ pub fn build_ask_prompt(
     // ~16k chars ≈ ~5.3k tokens, under the smallest provider gate
     // (Groq refuses prompts above ~6000 tokens, 3 chars/token).
     const PROMPT_CHAR_BUDGET: usize = 16_000;
-    let mut market_data = market_data.to_string();
+    // Split the market block into a protected CORE (portfolio P&L + live quotes
+    // + global metrics + strategy) and a SUPPLEMENTARY tail (local-memory
+    // trajectory / chart / regime / seasonality) that sits after
+    // `SUPPLEMENTARY_MARKER`. Under token pressure the supplementary tail is
+    // dropped WHOLE before anything else, so the live prices in the core are
+    // never truncated away (the old behaviour cut the block end-first and could
+    // slice BTC/LINK out of the quotes while /price still knew them).
+    let (mut market_core, extra_raw) = match market_data.find(SUPPLEMENTARY_MARKER) {
+        Some(i) => (
+            market_data[..i].to_string(),
+            market_data[i + SUPPLEMENTARY_MARKER.len()..].to_string(),
+        ),
+        None => (market_data.to_string(), String::new()),
+    };
+    let mut market_extra: Option<String> = if extra_raw.is_empty() {
+        None
+    } else {
+        Some(extra_raw)
+    };
     let mut news_context = news_context.to_string();
     loop {
+        let market_block = match &market_extra {
+            Some(extra) => format!("{}{}", market_core, extra),
+            None => market_core.clone(),
+        };
         let prompt = format!(
         "You are a personal AI financial advisor for a crypto investor. \
          You have full knowledge of their portfolio, current market conditions, and recent news.\n\n\
@@ -285,7 +315,7 @@ pub fn build_ask_prompt(
          FRESHNESS & UNCERTAINTY RULE: your live web-search results were fetched just now; cached news may be a day old. If the user asks about something very recent (an event, exploit, listing, ruling, price move) and the provided context does not contain it, say plainly that you cannot confirm it from the available data as of {current_date} — do NOT invent details, dates or numbers, and do NOT present training knowledge as breaking news. Prefer the newest dated source and mention its date.\n\
          PRICE QUOTING RULE: if CURRENT MARKET DATA lists a price for a coin, quote that exact number — never substitute a price from training memory, and never contradict a price you already quoted earlier in this conversation or that is present in the portfolio block. If the current price for a coin is NOT provided anywhere in this prompt, say plainly that you do not have its live price, or give an explicitly-labelled rough estimate — do NOT state a precise number as if it were live.\n\n\
          PORTFOLIO:\n{portfolio_context}\n\n\
-         CURRENT MARKET DATA:\n{market_data}\n\n\
+         CURRENT MARKET DATA:\n{market_block}\n\n\
          {intel_section}\
          {memory_section}\
          RECENT NEWS:\n{news_context}\n\n\
@@ -330,19 +360,45 @@ pub fn build_ask_prompt(
         if prompt.len() <= PROMPT_CHAR_BUDGET {
             return prompt;
         }
-        // Over budget: cut the largest non-empty block, but keep the freshly
-        // fetched web digest intact while any other block still has text. It is
-        // the freshest, most expensive context and the one the question asked for.
+        // Over budget.
+        // 1) Drop the supplementary market-memory tail first — it is the least
+        //    critical and the bulkiest part, while the core (live quotes + P&L)
+        //    must always survive intact.
+        if market_extra.take().is_some() {
+            continue;
+        }
+        // 2) Otherwise shave the largest remaining soft block (news / intel),
+        //    keeping the freshly fetched web digest intact while any other block
+        //    still has text. It is the freshest, most expensive context and the
+        //    one the question asked for. The protected market core is only
+        //    trimmed as a last resort, once every softer block is already minimal.
         let over = prompt.len() - PROMPT_CHAR_BUDGET;
-        let non_web = [&mut news_context, &mut market_data, &mut intel_section]
-            .into_iter()
-            .filter(|b| !b.is_empty())
-            .max_by_key(|b| b.len());
-        let target = match non_web {
-            Some(b) => Some(b),
-            None if !web_section.is_empty() => Some(&mut web_section),
-            None => None,
-        };
+        // Pick the largest SOFT block that can still shrink. News / intel go
+        // first, then the fresh web digest, and only as an absolute last resort
+        // the protected market core (live quotes + P&L). A block already at the
+        // floor is not a candidate, so a stub news block can never make us bail
+        // out while web / core are still huge.
+        const MIN_KEEP: usize = 400;
+        // A block must be meaningfully larger than the floor before we can trim
+        // it: cutting to `MIN_KEEP` and appending the truncation marker (~40
+        // chars) must still leave it strictly shorter than it was, otherwise we
+        // would loop forever on an already-stub block.
+        const SHRINKABLE: usize = MIN_KEEP + 64;
+        let mut target: Option<&mut String> = None;
+        let mut best = SHRINKABLE;
+        if news_context.len() > best {
+            best = news_context.len();
+            target = Some(&mut news_context);
+        }
+        if intel_section.len() > best {
+            target = Some(&mut intel_section);
+        }
+        if target.is_none() && web_section.len() > SHRINKABLE {
+            target = Some(&mut web_section);
+        }
+        if target.is_none() && market_core.len() > SHRINKABLE {
+            target = Some(&mut market_core);
+        }
         let Some(block) = target else {
             // Nothing left to cut — return the best we can do.
             return prompt;
@@ -598,6 +654,49 @@ mod tests {
         assert!(prompt.contains(portfolio));
         // At least one truncation marker should be present.
         assert!(prompt.contains("truncated to fit provider window"));
+    }
+
+    #[test]
+    fn ask_prompt_preserves_live_quotes_when_supplementary_context_is_huge() {
+        // Regression: the market block used to be trimmed end-first, so a large
+        // local-memory tail could slice BTC/LINK out of the live quotes even
+        // though /price knew them. The quotes MUST survive.
+        let code = "x".repeat(25_000);
+        let news = "y".repeat(25_000);
+        let market = format!(
+            "PORTFOLIO P&L (live quotes vs avg buy):\n\u{2022} LINK: 63.7 @ avg 7.74 \u{2192} now 9.1 (+17.0%) | unrealized +86 USD\n\n\
+             CURRENT MARKET DATA:\nQuotes:\n- Symbol: BTC\n  Price_USD: 64254.82\n- Symbol: ETH\n  Price_USD: 1678.31\n- Symbol: SOL\n  Price_USD: 69.80\n- Symbol: LINK\n  Price_USD: 9.10\n\n{}",
+            crate::crypto::ai::prompts::SUPPLEMENTARY_MARKER
+        );
+        let market = format!("{market}{code}");
+
+        let prompt = build_ask_prompt(
+            "\u{43d}\u{430} \u{447}\u{442}\u{43e} \u{441}\u{43a}\u{438}\u{434}\u{43a}\u{430} \u{441}\u{435}\u{439}\u{447}\u{430}\u{441} \u{431}\u{43e}\u{43b}\u{44c}\u{448}\u{435}",
+            "PORTFOLIO: 0.1 BTC, 1 ETH, 1 SOL, 63 LINK",
+            &market,
+            "",
+            &news,
+            "",
+            "2026-12-04",
+            None,
+            None,
+            "",
+            "ru",
+        );
+
+        // Fit the provider window...
+        assert!(prompt.len() <= 32_000, "prompt too large: {}", prompt.len());
+        // ...and every live price line survived the trim.
+        for needle in [
+            "Price_USD: 64254.82",
+            "Price_USD: 1678.31",
+            "Price_USD: 69.80",
+            "Price_USD: 9.10",
+        ] {
+            assert!(prompt.contains(needle), "missing live quote: {needle}");
+        }
+        // The bulky supplementary local context was dropped, not the prices.
+        assert!(!prompt.contains(crate::crypto::ai::prompts::SUPPLEMENTARY_MARKER));
     }
 
     #[test]

@@ -259,10 +259,14 @@ pub(crate) async fn build_market_data(
                 }),
                 Err(_) => String::new(),
             };
+            // The full portfolio is already rendered in the prompt's PORTFOLIO
+            // block, so here we only add the live P&L delta. Repeating the
+            // holdings list would waste budget and push the prompt over the
+            // provider window (which used to trigger quote truncation).
             let portfolio_section = if pnl_block.is_empty() {
-                portfolio_context.to_string()
+                String::new()
             } else {
-                format!("{}\n\n{}", portfolio_context, pnl_block)
+                format!("{}\n\n", pnl_block)
             };
 
             let mut onchain_str = String::from("ON_CHAIN_METRICS (Pre-fetched via APIs):\n");
@@ -324,7 +328,7 @@ pub(crate) async fn build_market_data(
             }
 
             format!(
-                "PORTFOLIO:\n{}\n\nCURRENT MARKET DATA:\nQuotes:\n{}\n\n{}\n{}\n\nGlobal Market Context:\nFear & Greed Index: {}\n{}",
+                "{}CURRENT MARKET DATA:\nQuotes:\n{}\n\n{}\n{}\n\nGlobal Market Context:\nFear & Greed Index: {}\n{}",
                 portfolio_section, quotes_str, onchain_str, tradfi_str, fear_greed, global_info
             )
         }
@@ -335,46 +339,51 @@ pub(crate) async fn build_market_data(
     // a fixed 30d, so "how did BTC do this year" gets a year of context.
     // Phase C — deterministic strategy layer: regime rules that stop the model
     // from chasing peaks or panicking at spikes.
+    // Supplementary local-memory context. It is bulky and optional, so it is
+    // collected separately and appended behind `SUPPLEMENTARY_MARKER`.
+    // `build_ask_prompt` drops this whole tail first when the prompt exceeds the
+    // provider window, keeping the live quotes and P&L above intact.
+    let mut extras = String::new();
     if crate::crypto::ai::scenario::active_scenario().is_none() {
         let depth = question_depth_days(question);
         let traj =
             crate::crypto::ai::market_memory::trajectory_context(sqlite, symbols, depth).await;
         if !traj.is_empty() {
-            market_data.push_str(&format!("\n\n{}", traj));
+            extras.push_str(&format!("\n\n{}", traj));
         }
         // Chart view: RSI / SMA / support-resistance / volatility from local
         // OHLCV so the model can reason about charts, not just % deltas.
         let chart =
             crate::crypto::ai::market_memory::chart_context_block(sqlite, symbols, depth).await;
         if !chart.is_empty() {
-            market_data.push_str(&format!("\n\n{}", chart));
+            extras.push_str(&format!("\n\n{}", chart));
         }
         // Trained strategy: top configs from historical sweeps, so advice is
         // grounded in what worked for these symbols, not generic platitudes.
         let trained = crate::crypto::ai::market_memory::trained_strategy_block(symbols, 3).await;
         if !trained.is_empty() {
-            market_data.push_str(&format!("\n\n{}", trained));
+            extras.push_str(&format!("\n\n{}", trained));
         }
         // Market calendar: halving phase + trained monthly seasonality, so the
         // model knows the cyclical regime ("N days after halving", "October
         // historically +X%") instead of only implicit window memory.
         let calendar = crate::crypto::ai::market_memory::seasonality_context_block(symbols).await;
         if !calendar.is_empty() {
-            market_data.push_str(&format!("\n\n{}", calendar));
+            extras.push_str(&format!("\n\n{}", calendar));
         }
         // Market locality: deterministic snapshot + engine/ensemble verdict at
         // the latest close — the "is 81k BTC a buy?" answer grounded in the
         // same OHLCV the backtests replay.
         let locality = crate::crypto::ai::market_memory::locality_context_block(symbols).await;
         if !locality.is_empty() {
-            market_data.push_str(&format!("\n\n{}", locality));
+            extras.push_str(&format!("\n\n{}", locality));
         }
         // Regime & trained profiles: current regime per symbol + what the best
         // config for that regime historically earned — the "market is EUPHORIA,
         // bot historically earned +127% ETH with d15-tp3.0" grounding.
         let regime_block = crate::crypto::ai::market_memory::regime_context_block(symbols).await;
         if !regime_block.is_empty() {
-            market_data.push_str(&format!("\n\n{}", regime_block));
+            extras.push_str(&format!("\n\n{}", regime_block));
         }
     }
     let strategy_block = if let Some(sc) = crate::crypto::ai::scenario::active_scenario() {
@@ -385,8 +394,16 @@ pub(crate) async fn build_market_data(
             &quote_signals,
         )
     };
+    // The deterministic strategy guidance is compact and valuable — keep it in
+    // the protected core so it is never trimmed away.
     if !strategy_block.is_empty() {
         market_data.push_str(&format!("\n\n{}", strategy_block));
+    }
+    // Append the supplementary tail behind a marker so `build_ask_prompt` can
+    // drop it wholesale under token pressure without touching the core.
+    if !extras.is_empty() {
+        market_data.push_str(crate::crypto::ai::prompts::SUPPLEMENTARY_MARKER);
+        market_data.push_str(&extras);
     }
 
     market_data
