@@ -69,17 +69,6 @@
             "priority": 5
         },
         {
-            "alias": "qwen3-30b-cf",
-            "provider": "Cloudflare",
-            "roles": [
-                "news",
-                "watcher"
-            ],
-            "id": "@cf/qwen/qwen3-30b-a3b-fp8",
-            "display": "Cloudflare Qwen3 30B",
-            "priority": 6
-        },
-        {
             "alias": "ministral-14b",
             "provider": "Mistral",
             "roles": [

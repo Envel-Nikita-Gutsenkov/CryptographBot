@@ -40,6 +40,11 @@ pub const CONSECUTIVE_BAN_THRESHOLD: u32 = 3;
 /// Bench duration for a model on a failure streak. Inside the 1–6 h window the
 /// spec asks for; long enough to stop the bleed, short enough to self-heal.
 pub const CONSECUTIVE_BAN_SECS: u64 = 3 * 3600;
+/// Bench duration for a model the provider says no longer exists (HTTP 410 /
+/// "deprecated" / model_not_found). This will not fix itself by retrying, so it
+/// is quarantined for a full day instead of the generic 1 h COOLDOWN — which
+/// used to re-probe a dead endpoint every hour forever.
+pub const PERMANENT_BAN_SECS: u64 = 86_400;
 
 /// Record an outcome for a `Provider:model` key and return the resulting streak
 /// of consecutive failures (reset to 0 by a success).

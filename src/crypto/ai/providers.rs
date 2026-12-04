@@ -101,6 +101,47 @@ fn provider_id_provider(p: &Provider) -> String {
     format!("{p:?}")
 }
 
+/// The prompt did not fit a free tier's per-minute token gate (HTTP 413 / TPM).
+/// Not the model's fault: smaller interactive prompts still work, so it must not
+/// count toward the model's error rate or trip its circuit breaker.
+fn is_payload_too_large(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.contains("prompt too large")
+        || e.contains("payload too large")
+        || e.contains("413")
+        || e.contains("context length")
+        || e.contains("context_length_exceeded")
+        || e.contains("maximum context")
+        || e.contains("request too large")
+}
+
+/// A rate limit / burst 429. The model is healthy, just busy — treat it like a
+/// transient failure rather than a real model error.
+fn is_rate_limited(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.contains("429") || e.contains("rate limit") || e.contains("too many requests")
+}
+
+/// The provider permanently removed this model (HTTP 410 / deprecated /
+/// model_not_found). Retrying is pointless — quarantine it instead of the
+/// generic 1 h COOLDOWN that keeps re-probing a dead endpoint.
+fn is_permanent_model_gone(err: &str) -> bool {
+    let e = err.to_lowercase();
+    // Match HTTP 410 only in status-shaped contexts so a random token count or
+    // latency ("410 ms") cannot quarantine a healthy model for a day.
+    let http_410 = e.contains("http 410")
+        || e.contains("http/410")
+        || e.contains("status 410")
+        || e.contains("410 gone")
+        || e.contains("410:");
+    http_410
+        || e.contains("deprecated")
+        || e.contains("model_not_found")
+        || e.contains("no such model")
+        || e.contains("model not found")
+        || e.contains("does not exist")
+}
+
 /// Call exactly ONE provider/model entry (no alias expansion).
 /// Used by the health worker to attribute errors to the correct provider
 /// and as the internal dispatch for `call_any_model`.
@@ -206,16 +247,37 @@ pub async fn call_single_model(
     // Production ok/err/latency feed model_stats (quality=0 — benchmarks are the
     // only quality source). Best-effort: a stats write must never break a call.
     let provider_str = format!("{:?}", info.provider);
-    if let Some(store) = &db {
-        let ok = result.is_ok();
-        let _ = store.record_model_stats(&provider_str, &info.id, latency_ms, ok, 0.0);
+    let ok = result.is_ok();
+    let err_string = result.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+    // A prompt that does not fit a TPM gate, a burst rate limit (429), or a
+    // provider-wide quota exhaustion is not the MODEL's fault. Counting these as
+    // failures used to inflate error rates (Groq ~35%, Gemini ~58%) and let a few
+    // oversized news prompts ban a perfectly healthy model for 3 h — including
+    // for interactive /ask calls.
+    let not_model_fault = !ok
+        && (is_payload_too_large(&err_string)
+            || is_rate_limited(&err_string)
+            || crate::crypto::ai::pools::quota_cooldown_secs(&err_string).is_some());
+
+    let mut failure_streak = 0u32;
+    if not_model_fault {
+        tracing::debug!(
+            "Provider {:?} for model {} skipped a tracked failure (not model fault): {}",
+            info.provider,
+            info.id,
+            err_string
+        );
+    } else {
+        if let Some(store) = &db {
+            let _ = store.record_model_stats(&provider_str, &info.id, latency_ms, ok, 0.0);
+        }
+        // Feed the per-day dead-model detector regardless of DB availability.
+        crate::crypto::ai::pools::record_model_outcome(&info.alias, ok);
+        // Consecutive-failure streak drives the short-circuit ban below.
+        let breaker_key = format!("{:?}:{}", info.provider, info.id);
+        failure_streak =
+            crate::crypto::ai::pools::record_failure_streak(&breaker_key, ok);
     }
-    // Feed the per-day dead-model detector regardless of DB availability.
-    crate::crypto::ai::pools::record_model_outcome(&info.alias, result.is_ok());
-    // Consecutive-failure streak drives the short-circuit ban below.
-    let breaker_key = format!("{:?}:{}", info.provider, info.id);
-    let failure_streak =
-        crate::crypto::ai::pools::record_failure_streak(&breaker_key, result.is_ok());
 
     match result {
         Ok(res) => {
@@ -233,12 +295,36 @@ pub async fn call_single_model(
             // fault: smaller interactive prompts still work, so neither the model
             // nor the provider should be benched for it. Debug level because this
             // is expected for the big news prompts (Groq allows 8k TPM).
-            if err_s.contains("prompt too large") {
+            if is_payload_too_large(&err_s) {
                 crate::crypto::ai::metrics::record_error(&provider_id);
                 tracing::debug!(
                     "Provider {:?} skipped for model {}: {}",
                     info.provider,
                     info.id,
+                    err_s
+                );
+                return Err(e);
+            }
+            // The provider permanently removed this model (HTTP 410 /
+            // "deprecated" / model_not_found). Retrying next hour is pure waste,
+            // so quarantine it for a full day in both the in-memory breaker and
+            // the persisted health table. Handle this BEFORE the generic
+            // COOLDOWN write below so a dead endpoint is not re-probed hourly.
+            if is_permanent_model_gone(&err_s) {
+                crate::crypto::ai::metrics::record_error(&provider_id);
+                crate::crypto::ai::pools::ban_provider_model(
+                    &info.provider,
+                    info.id.as_str(),
+                    crate::crypto::ai::pools::PERMANENT_BAN_SECS,
+                );
+                if let Some(store) = &db {
+                    store.update_model_health(&provider_id, "DEAD", Some(err_s.clone()));
+                }
+                tracing::warn!(
+                    "Model {:?}/{} is permanently gone (deprecated/removed); quarantined for {}s: {}",
+                    info.provider,
+                    info.id,
+                    crate::crypto::ai::pools::PERMANENT_BAN_SECS,
                     err_s
                 );
                 return Err(e);
@@ -467,10 +553,6 @@ pub async fn call_last_resort(
     w2.push(job("gpt-oss-20b", "Groq", {
         let (c, p) = (c.clone(), gp.clone());
         async move { call_groq_model(&c, "openai/gpt-oss-20b", &p).await }
-    }));
-    w2.push(job("qwen3-30b-cf", "Cloudflare", {
-        let (c, p) = (c.clone(), gp.clone());
-        async move { call_cloudflare_model(&c, "@cf/qwen/qwen3-30b-a3b-fp8", &p).await }
     }));
     w2.push(job("command-a-reasoning", "Cohere", {
         let (c, p) = (c.clone(), gp.clone());
@@ -1347,5 +1429,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("prompt too large"), "got: {err}");
+    }
+
+    #[test]
+    fn payload_too_large_is_not_a_model_fault() {
+        assert!(is_payload_too_large(
+            "prompt too large for Groq TPM limit (~9000 tokens, cap 8000/min)"
+        ));
+        assert!(is_payload_too_large("HTTP 413 Payload Too Large"));
+        assert!(is_payload_too_large(
+            "context_length_exceeded: maximum context length is 8192 tokens"
+        ));
+        assert!(!is_payload_too_large("HTTP 500 internal server error"));
+    }
+
+    #[test]
+    fn rate_limit_is_transient_not_a_model_fault() {
+        assert!(is_rate_limited("HTTP 429 Too Many Requests"));
+        assert!(is_rate_limited("rate limit exceeded, retry in 2s"));
+        assert!(!is_rate_limited("HTTP 500"));
+    }
+
+    #[test]
+    fn deprecated_models_are_detected_as_permanently_gone() {
+        assert!(is_permanent_model_gone(
+            "Cloudflare returned HTTP 410: model qwen3-30b-a3b is deprecated"
+        ));
+        assert!(is_permanent_model_gone("error: model_not_found"));
+        assert!(is_permanent_model_gone("no such model: foo"));
+        assert!(!is_permanent_model_gone("HTTP 503 service unavailable"));
+        assert!(!is_permanent_model_gone("prompt too large"));
     }
 }
