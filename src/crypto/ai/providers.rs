@@ -140,6 +140,12 @@ fn is_permanent_model_gone(err: &str) -> bool {
         || e.contains("no such model")
         || e.contains("model not found")
         || e.contains("does not exist")
+        // A model the current account/plan cannot use (e.g. Mistral HTTP 403
+        // `tier_not_allowed`) will never succeed on this deployment — retrying
+        // it hourly just burns calls. Treat it as permanently unavailable.
+        || e.contains("tier_not_allowed")
+        || e.contains("not available in your subscription")
+        || e.contains("not available in your plan")
 }
 
 /// Call exactly ONE provider/model entry (no alias expansion).
@@ -1457,6 +1463,9 @@ mod tests {
         ));
         assert!(is_permanent_model_gone("error: model_not_found"));
         assert!(is_permanent_model_gone("no such model: foo"));
+        assert!(is_permanent_model_gone(
+            r#"Mistral HTTP 403: {"message":"This model is not available in your subscription tier","type":"tier_not_allowed"}"#
+        ));
         assert!(!is_permanent_model_gone("HTTP 503 service unavailable"));
         assert!(!is_permanent_model_gone("prompt too large"));
     }
