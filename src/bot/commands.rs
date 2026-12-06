@@ -62,6 +62,12 @@ pub enum Command {
     Patch(String),
     #[command(description = "Ask AI anything about your portfolio: /ask why is ETH falling?")]
     Ask(String),
+    #[command(
+        description = "Dialogue threads: /thread | new [name] | use N | rename N name | del N"
+    )]
+    Thread(String),
+    #[command(description = "Key dates: /calendar [days] — FOMC, CPI, options expiry (Minsk time)")]
+    Calendar(String),
     #[command(description = "Forecast: /forecast BTC | horizons 1/3/5/7/14/30/90/180d")]
     Forecast(String),
     #[command(description = "Dip zones & buy-the-dip verdict: /dip BTC")]

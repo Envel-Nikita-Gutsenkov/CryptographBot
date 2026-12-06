@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod blockchain;
+pub mod calendar;
 pub mod charts;
 pub mod client;
 pub mod consensus;

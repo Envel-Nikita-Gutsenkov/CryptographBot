@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    format_ask_history,
+    format_thread_context,
     market::build_market_data,
     news::build_news_context,
     reflect::{needs_reflection, reflect_and_refine},
@@ -233,6 +233,10 @@ pub async fn execute_ask_pipeline(
     )
     .await;
 
+    // Upcoming key dates (FOMC/CPI/expiry…). Bounded network call inside; an
+    // unreachable feed degrades to locally computed crypto dates.
+    let calendar_context = crate::crypto::calendar::context_block(7).await;
+
     let current_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
 
     // Load cached market intelligence from SQLite — TTL: 1h (refreshed every 30min by worker)
@@ -395,8 +399,16 @@ pub async fn execute_ask_pipeline(
         }
     }
 
-    let ask_history = sqlite.load_ask_history(user_id).await.unwrap_or_default();
-    let ask_history_str = format_ask_history(&ask_history);
+    // Active dialogue thread: name + a bounded window of recent exchanges.
+    // This is the "economical memory zone" — coherent without the whole blob.
+    let (thread_name, thread_history) = sqlite
+        .load_thread_context(user_id, crate::db::threads::THREAD_PROMPT_EXCHANGES)
+        .await
+        .unwrap_or_else(|_| (
+            crate::db::threads::DEFAULT_THREAD_NAME.to_string(),
+            Vec::new(),
+        ));
+    let ask_history_str = format_thread_context(&thread_name, &thread_history);
 
     let prompt = build_ask_prompt(
         &question,
@@ -404,6 +416,7 @@ pub async fn execute_ask_pipeline(
         &market_data,
         &market_intel_context,
         &news_context,
+        &calendar_context,
         &web_search_context,
         &current_date,
         reply_context.as_deref(),
@@ -524,16 +537,11 @@ pub async fn execute_ask_pipeline(
         }
     };
 
-    // Persist the Q/A pair so replying to a previous answer continues the
-    // dialogue (multi-turn memory, bounded to the last 12 exchanges).
+    // Persist the exchange into the active thread (bounded on disk). Replying
+    // to a previous answer or just asking the next question continues the same
+    // frame until the user switches threads.
     if let Ok(answer) = &final_answer {
-        let mut history = sqlite.load_ask_history(user_id).await.unwrap_or_default();
-        history.push((question.to_string(), answer.clone()));
-        if history.len() > 12 {
-            let excess = history.len() - 12;
-            history.drain(..excess);
-        }
-        sqlite.save_ask_history(user_id, &history).await;
+        let _ = sqlite.append_thread_exchange(user_id, question, answer).await;
     }
 
     final_answer

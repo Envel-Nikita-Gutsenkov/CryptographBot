@@ -745,6 +745,12 @@ impl SqliteStore {
         })
     }
 
+    /// Path of the underlying SQLite file (used by sibling modules such as
+    /// `db::threads` that open their own connections).
+    pub(crate) fn db_path(&self) -> &str {
+        &self.db_path
+    }
+
     /// Synchronously initialize the database schema (useful to call at startup before loading data)
     pub fn initialize_schema(db_path: &str) -> anyhow::Result<()> {
         let mut conn = Connection::open(db_path)?;
@@ -2445,6 +2451,32 @@ fn init_db(conn: &mut Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS ask_history (
             user_id INTEGER PRIMARY KEY,
             data TEXT NOT NULL,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        -- Named /ask dialogue threads (see db::threads). Created here so the
+        -- tables exist offline; db::threads also self-heals older databases.
+        CREATE TABLE IF NOT EXISTS ask_threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ask_threads_user
+            ON ask_threads(user_id, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS ask_thread_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            thread_id INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ask_thread_msgs
+            ON ask_thread_messages(thread_id, id);
+        CREATE TABLE IF NOT EXISTS ask_active_thread (
+            user_id INTEGER PRIMARY KEY,
+            thread_id INTEGER NOT NULL,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
 

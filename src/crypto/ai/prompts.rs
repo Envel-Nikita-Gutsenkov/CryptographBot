@@ -230,6 +230,7 @@ pub fn build_ask_prompt(
     market_data: &str,
     market_intel_context: &str,
     news_context: &str,
+    calendar_context: &str,
     web_search: &str,
     current_date: &str,
     reply_context: Option<&str>,
@@ -301,6 +302,11 @@ pub fn build_ask_prompt(
         Some(extra_raw)
     };
     let mut news_context = news_context.to_string();
+    let mut calendar_section = if calendar_context.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{calendar_context}\n\n")
+    };
     loop {
         let market_block = match &market_extra {
             Some(extra) => format!("{}{}", market_core, extra),
@@ -319,6 +325,7 @@ pub fn build_ask_prompt(
          {intel_section}\
          {memory_section}\
          RECENT NEWS:\n{news_context}\n\n\
+         {calendar_section}\
          {web_section}\n\
          {reply_str}\
          {history_str}\
@@ -389,6 +396,10 @@ pub fn build_ask_prompt(
         if news_context.len() > best {
             best = news_context.len();
             target = Some(&mut news_context);
+        }
+        if calendar_section.len() > best {
+            best = calendar_section.len();
+            target = Some(&mut calendar_section);
         }
         if intel_section.len() > best {
             target = Some(&mut intel_section);
@@ -635,6 +646,7 @@ mod tests {
             &big, // market_data
             "",   // market_intel_context
             &big, // news_context
+            "",   // calendar_context
             &big, // web_search
             "2026-09-18",
             None,
@@ -677,6 +689,7 @@ mod tests {
             "",
             &news,
             "",
+            "",
             "2026-12-04",
             None,
             None,
@@ -709,6 +722,7 @@ mod tests {
             "BTC 75000",
             "",
             "no news",
+            "",
             "",
             "2026-09-18",
             None,

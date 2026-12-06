@@ -7,6 +7,7 @@ pub mod decide;
 pub mod ask;
 pub mod backup;
 pub mod bottom;
+pub mod calendar;
 pub mod dip;
 pub mod fng;
 pub mod forecast;
@@ -22,6 +23,7 @@ pub mod portfolio;
 pub mod price;
 pub mod settings;
 pub mod sniper;
+pub mod thread;
 pub mod trade;
 pub mod wallet;
 
@@ -39,6 +41,7 @@ pub use decide::handle_decide_cmd;
 pub use ask::handle_ask_cmd;
 pub use backup::{handle_backup, handle_restore_document};
 pub use bottom::{build_bottom_signal, handle_bottom_callback, handle_bottom_cmd};
+pub use calendar::handle_calendar_cmd;
 pub use dip::{build_dip_report, build_dip_report_and_closes, build_dip_report_closes_forecast, handle_dip_callback, handle_dip_cmd};
 pub use fng::handle_fng_cmd;
 pub use forecast::{build_forecast, handle_forecast_callback, handle_forecast_cmd};
@@ -56,6 +59,7 @@ pub use portfolio::{
 pub use price::{handle_price, handle_top};
 pub use settings::{handle_convert, handle_settings, handle_watchlist};
 pub use sniper::{build_sniper_report, handle_sniper_callback, handle_sniper_cmd};
+pub use thread::handle_thread_cmd;
 pub use trade::{handle_trade_cmd, handle_tradetask_cmd};
 pub use wallet::{
     handle_wallet_add, handle_wallet_delete, handle_wallet_list, handle_wallet_refresh,

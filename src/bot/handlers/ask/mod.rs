@@ -339,6 +339,33 @@ pub async fn run_cli_ask(
     Ok(())
 }
 
+/// Render the active thread's frame + its last exchanges for the prompt.
+/// Unlike [`format_ask_history`] this does not re-cap the number of exchanges
+/// (the caller already loads a bounded window) and it prefixes the thread name
+/// so the model knows which conversation it is continuing. Each message is
+/// truncated to keep the injected block economical.
+pub fn format_thread_context(name: &str, history: &[(String, String)]) -> String {
+    const MAX_CHARS: usize = 500;
+    if history.is_empty() {
+        return String::new();
+    }
+    let trunc = |s: &str| -> String {
+        let chars: Vec<char> = s.chars().collect();
+        if chars.len() > MAX_CHARS {
+            let mut t: String = chars.into_iter().take(MAX_CHARS).collect();
+            t.push_str("... (truncated)");
+            t
+        } else {
+            s.to_string()
+        }
+    };
+    let mut out = format!("Thread: \"{name}\"\n");
+    for (q, a) in history {
+        out.push_str(&format!("User: {}\nAssistant: {}\n", trunc(q), trunc(a)));
+    }
+    out
+}
+
 /// Render the last N /ask exchanges as a compact dialogue block for the prompt.
 /// Oldest exchanges are dropped first; each message is truncated to 500 chars.
 pub fn format_ask_history(history: &[(String, String)]) -> String {

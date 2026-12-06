@@ -201,6 +201,8 @@ fn build_handler() -> UpdateHandler<anyhow::Error> {
         .branch(case![Command::Ai(a)].endpoint(handle_ai_cmd))
         .branch(case![Command::Patch(a)].endpoint(handle_patch_cmd_ep))
         .branch(case![Command::Ask(a)].endpoint(handle_ask_cmd_ep))
+        .branch(case![Command::Thread(a)].endpoint(handle_thread_cmd_ep))
+        .branch(case![Command::Calendar(a)].endpoint(handle_calendar_cmd_ep))
         .branch(case![Command::Forecast(a)].endpoint(handle_forecast_cmd))
         .branch(case![Command::Dip(a)].endpoint(handle_dip_cmd))
         .branch(case![Command::Sniper(a)].endpoint(handle_sniper_cmd))
@@ -803,6 +805,18 @@ async fn handle_memo_cmd(
 ) -> anyhow::Result<()> {
     let user_id = msg.from().map(|u| u.id.0).unwrap_or(msg.chat.id.0 as u64);
     handlers::handle_memo_cmd(bot, msg, store, sqlite, user_id, args).await
+}
+async fn handle_thread_cmd_ep(
+    bot: Bot,
+    msg: Message,
+    sqlite: Arc<crate::db::SqliteStore>,
+    args: String,
+) -> anyhow::Result<()> {
+    let user_id = msg.from().map(|u| u.id.0).unwrap_or(msg.chat.id.0 as u64);
+    handlers::handle_thread_cmd(bot, msg, sqlite, user_id, args).await
+}
+async fn handle_calendar_cmd_ep(bot: Bot, msg: Message, args: String) -> anyhow::Result<()> {
+    handlers::handle_calendar_cmd(bot, msg, args).await
 }
 async fn handle_goal_cmd(
     bot: Bot,
