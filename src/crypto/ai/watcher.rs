@@ -563,7 +563,17 @@ fn incident_is_significant(topic: &str, text: &str) -> bool {
         Some(EntityKind::Wallet) => INCIDENT_WORDS
             .iter()
             .any(|w| w.active && lower.contains(w.needle)),
-        None => amount_is_headline(text),
+        // Generic (unnamed) classes. "vulnerability"/"phishing" are descriptive:
+        // a market-loss statistic such as "Glassnode reports $2.1B in Bitcoin
+        // losses ... highlight vulnerability to further declines" carries the
+        // class and a headline number but reports no event. Only concrete
+        // compromise wording (drained/stolen/halted withdrawals) promotes them.
+        // Other classes keep the headline-amount safety net so a real unnamed
+        // "$6.3B hack" still alerts.
+        None => match topic {
+            "vulnerability" | "phishing" => concrete,
+            _ => amount_is_headline(text),
+        },
     }
 }
 
@@ -1952,6 +1962,22 @@ mod tests {
                 "should be filtered: {text}"
             );
         }
+    }
+
+    #[test]
+    fn market_loss_statistic_with_vulnerability_word_is_not_an_incident() {
+        // Real prod article that produced a false "Security alert" after the
+        // advisory fix: a Bearish market statistic, not a compromise.
+        let text = "Glassnode reports $2.1B in Bitcoin losses for long-term holders. \
+                    The significant losses by long-term Bitcoin holders may signal a \
+                    potential market bottom, but also highlight vulnerability to \
+                    further declines.";
+        let topic = detect_security_topic(text).unwrap();
+        assert_eq!(topic, "vulnerability");
+        assert!(
+            !incident_is_significant(&topic, text),
+            "a market-loss statistic is not a security incident"
+        );
     }
 
     #[test]

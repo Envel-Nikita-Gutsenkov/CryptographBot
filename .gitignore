@@ -53,6 +53,9 @@ judge_baseline.json
 # Local agent scratch state (never commit)
 .agent/
 .commandcode/
+# Task log (kept local, never committed)
+TODO.md
+.agent/TODO.md
 
 # Test artifact: a literal file created when a test passes "sqlite::memory:" as a path
 sqlite::memory:
