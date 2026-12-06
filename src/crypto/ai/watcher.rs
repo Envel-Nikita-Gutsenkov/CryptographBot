@@ -569,10 +569,13 @@ fn incident_is_significant(topic: &str, text: &str) -> bool {
         // class and a headline number but reports no event. Only concrete
         // compromise wording (drained/stolen/halted withdrawals) promotes them.
         // Other classes keep the headline-amount safety net so a real unnamed
-        // "$6.3B hack" still alerts.
+        // "$6.3B hack" still alerts — but only when the text is actually about
+        // crypto. Otherwise a bank/finance story ("hackers exploit bank,
+        // stealing $4.5B") or a corporate-finance opinion piece would page
+        // crypto users about something they cannot act on.
         None => match topic {
             "vulnerability" | "phishing" => concrete,
-            _ => amount_is_headline(text),
+            _ => crypto_relevant(&lower) && amount_is_headline(text),
         },
     }
 }
@@ -1985,6 +1988,20 @@ mod tests {
         let text = "Unknown DeFi protocol hacked for $6.3B in the largest heist this year";
         let topic = detect_security_topic(text).unwrap();
         assert!(incident_is_significant(&topic, text));
+    }
+
+    #[test]
+    fn non_crypto_headline_exploit_is_not_a_security_incident() {
+        // An unnamed class (here "exploit") with a headline dollar figure only
+        // counts when the text is about crypto. A bank/finance story must not
+        // page crypto users even though it mentions a large loss.
+        let text = "Hackers exploit a retail bank's payment rails, stealing $4.5B
+            in one of the largest frauds of the decade.";
+        let topic = detect_security_topic(text).unwrap();
+        assert!(
+            !incident_is_significant(&topic, text),
+            "a non-crypto bank exploit must not raise a crypto security alert"
+        );
     }
 
     #[test]
