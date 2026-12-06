@@ -548,9 +548,14 @@ pub fn detect_security_keys(text: &str) -> Vec<String> {
 fn incident_is_significant(topic: &str, text: &str) -> bool {
     let lower = text.to_lowercase();
     let realized = has_realized_loss(&lower, text);
-    // A warning about a *possible* future problem is not news the user can act
-    // on. Only a confirmed loss promotes it to an incident.
-    if is_advisory(&lower) && !realized {
+    let concrete = has_concrete_compromise(&lower);
+    // A warning/prediction about a *possible* future problem is not news the
+    // user can act on. A headline dollar figure is NOT by itself a loss:
+    // opinion pieces about corporate finance (dividends, convertible notes,
+    // cash reserves, a critic's cash-shortfall forecast) are full of big
+    // numbers and the word "exploit" yet describe no event. Only concrete
+    // custody wording (drained/stolen/withdrawals halted) promotes an advisory.
+    if is_advisory(&lower) && !concrete {
         return false;
     }
     match entity_by_key(topic).map(|e| e.kind) {
@@ -631,7 +636,15 @@ fn amount_is_headline(text: &str) -> bool {
 /// about a possible problem. Either a headline-sized dollar loss or concrete
 /// custody wording (halted withdrawals, drained hot wallet, stolen funds).
 fn has_realized_loss(lower: &str, text: &str) -> bool {
-    amount_is_headline(text) || CUSTODY_COMPROMISE_WORDS.iter().any(|w| lower.contains(w))
+    amount_is_headline(text) || has_concrete_compromise(lower)
+}
+
+/// Concrete evidence that funds actually moved out of, or were frozen at, a
+/// custodian. Deliberately narrower than `has_realized_loss`: a headline dollar
+/// amount alone does not qualify, because corporate-finance numbers in an
+/// opinion piece are not losses.
+fn has_concrete_compromise(lower: &str) -> bool {
+    CUSTODY_COMPROMISE_WORDS.iter().any(|w| lower.contains(w))
 }
 
 /// True when a market-wide (`GENERAL`) headline is about crypto at all. Coin
@@ -836,6 +849,16 @@ fn extract_security_snippet(text: &str) -> Option<String> {
     } else {
         Some(snippet.chars().take(500).collect())
     }
+}
+
+/// The article headline, recovered from the `"{title}. {body}"` layout used by
+/// the incident builder. Kept short so it does not crowd out the snippet.
+fn security_headline(text: &str) -> String {
+    let head = text
+        .split_once(". ")
+        .map(|(h, _)| h)
+        .unwrap_or(text);
+    head.chars().take(160).collect::<String>().trim().to_string()
 }
 
 /// Minimum local OHLCV samples (10-min cadence → ~2h of coverage) before the
@@ -1443,7 +1466,16 @@ async fn compose_security_digest(
     let mut source = String::new();
     for (i, (topic, text)) in incidents.iter().enumerate() {
         let snippet = extract_security_snippet(text).unwrap_or_else(|| text.clone());
-        source.push_str(&format!("[{}] {}\n\n", topic, snippet));
+        // The matched sentence often refers to "the company"/"the platform"
+        // without naming it, which produced alerts that named no one. Prepend
+        // the headline so the model can see the actual subject.
+        let headline = security_headline(text);
+        let entry = if headline.is_empty() || snippet.contains(headline.as_str()) {
+            snippet
+        } else {
+            format!("{headline} — {snippet}")
+        };
+        source.push_str(&format!("[{}] {}\n\n", topic, entry));
         if i + 1 >= incidents.len() {
             break;
         }
@@ -1811,6 +1843,26 @@ mod tests {
             Some(2.65e6)
         );
         assert_eq!(incident_amount_usd("no numbers here"), None);
+    }
+
+    #[test]
+    fn corporate_finance_opinion_piece_is_not_a_security_incident() {
+        // Regression: 2026-12-06 a critic's forecast that Strategy (MSTR) could
+        // face a cash shortfall by 2028 was sent as a meaningless "Security
+        // alert". It has an incident word ("exploit"), huge dollar figures and
+        // the advisory word "warned" — but no funds were lost and no company
+        // was even named in the excerpt.
+        let text = "This Critic Claims Strategy Could Face a Cash Shortfall by 2028. \
+            Analyst Travis Kling has warned that the company could run out of cash by \
+            March 2028. According to him, years of the company's capital structure \
+            choices, not BTC itself, have set up a squeeze that the market could \
+            exploit. Strategy holds about $4.5 billion in cash against dividends of \
+            roughly $1.3 billion per year.";
+        let topic = detect_security_topic(text).unwrap();
+        assert!(
+            !incident_is_significant(&topic, text),
+            "a cash-shortfall opinion piece must not raise a security alert"
+        );
     }
 
     #[test]
