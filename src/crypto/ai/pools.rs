@@ -342,7 +342,12 @@ pub fn quota_cooldown_secs(err: &str) -> Option<u64> {
         || e.contains("rate limit")
         || e.contains("too many requests")
         || e.contains("quota")
-        || e.contains("resource_exhausted");
+        || e.contains("resource_exhausted")
+        // Cryptograph's own in-code monthly budget (DeepSeek) reports
+        // "DeepSeek budget: monthly request budget exceeded (...)". It is a
+        // month-wide account cap, not a model fault: without this branch it
+        // was counted as a model error, benched and marked COOLDOWN every cycle.
+        || (e.contains("monthly") && e.contains("budget"));
     if !is_quota {
         return None;
     }
@@ -360,7 +365,8 @@ pub fn quota_cooldown_secs(err: &str) -> Option<u64> {
     let monthly = (e.contains("trial key") && e.contains("month"))
         || e.contains("api calls / month")
         || e.contains("calls per month")
-        || e.contains("monthly limit");
+        || e.contains("monthly limit")
+        || (e.contains("monthly") && e.contains("budget"));
     if let Some(secs) = parse_retry_after(&e) {
         // Trust the provider's own reset hint, with a small safety margin.
         return Some(secs.saturating_add(30).clamp(60, 86_400));
@@ -598,6 +604,17 @@ pub fn pool_status_report() -> Vec<String> {
     lines
 }
 
+/// True when this configured model is currently quarantined by the in-memory
+/// circuit breaker (deprecated model, permanent auth error, failure streak).
+/// Checked at selection time so cycles do not keep picking — and logging a
+/// failure for — a model that the provider layer will reject immediately.
+fn model_banned_in_memory(m: &ModelConfig) -> bool {
+    m.provider
+        .parse::<crate::crypto::ai::providers::Provider>()
+        .map(|p| is_banned(&p, &m.id))
+        .unwrap_or(false)
+}
+
 pub fn get_available_models(role: Option<&str>) -> Vec<String> {
     let mut models_file = ModelsFile {
         models: load_all_models(),
@@ -630,7 +647,9 @@ pub fn get_available_models(role: Option<&str>) -> Vec<String> {
     /// parked model per cycle (Gemini + Cloudflare carry four models between
     /// them). The reset is recorded by the provider layer in [`PROVIDER_EXHAUSTED`].
     fn usable(m: &ModelConfig) -> bool {
-        key_available(&m.provider.to_lowercase()) && !is_provider_exhausted(&m.provider)
+        key_available(&m.provider.to_lowercase())
+            && !is_provider_exhausted(&m.provider)
+            && !model_banned_in_memory(m)
     }
 
     let mut primary: Vec<ModelConfig> = Vec::new();
@@ -770,6 +789,39 @@ mod tests {
             "a benched model must be visible in the report: {report}"
         );
         clear_provider_model_ban(&provider, "status-report-probe");
+    }
+
+    #[test]
+    fn quota_cooldown_detects_internal_monthly_budget() {
+        let expected = secs_until_next_month_start();
+        for err in [
+            "DeepSeek budget: monthly request budget exceeded (150 / 150)",
+            "DeepSeek budget: monthly token budget would be exceeded (2999000 + ~15000 > 3000000)",
+        ] {
+            let secs = quota_cooldown_secs(err).expect("monthly budget must be a quota error");
+            assert!(
+                secs.abs_diff(expected) <= 5,
+                "monthly budget must wait for the next month, got {secs} (expected ~{expected})"
+            );
+        }
+    }
+
+    #[test]
+    fn banned_model_is_filtered_at_selection_time() {
+        let provider = crate::crypto::ai::providers::Provider::Gemini;
+        let m = ModelConfig {
+            id: "selection-ban-probe".to_string(),
+            display: "probe".to_string(),
+            alias: "selection-ban-probe".to_string(),
+            provider: "Gemini".to_string(),
+            roles: vec!["main".to_string()],
+            priority: 0,
+        };
+        assert!(!model_banned_in_memory(&m));
+        ban_provider_model(&provider, &m.id, 60);
+        assert!(model_banned_in_memory(&m));
+        clear_provider_model_ban(&provider, &m.id);
+        assert!(!model_banned_in_memory(&m));
     }
 
     #[test]
