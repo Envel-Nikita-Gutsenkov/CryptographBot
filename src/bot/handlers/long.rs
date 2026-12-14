@@ -155,7 +155,7 @@ pub fn render_symbol(
         let branch = if i + 1 == total { "└" } else { "├" };
         let dot = if w.change_pct >= 0.0 { "🟢" } else { "🔴" };
         text.push_str(&format!(
-            "{} {} : {} {}  ({})  {:.0}%\n",
+            "{} {} : {} {}  \\({}\\)  {:.0}%\n",
             branch,
             esc(&window_label(w)),
             dot,
@@ -424,5 +424,8 @@ mod tests {
         assert!(text.contains("└"));
         assert!(!text.contains("<pre>"));
         assert!(!text.contains("<b>"));
+        // MarkdownV2: literal parentheses in the range column must be escaped,
+        // or Telegram rejects the whole message with "can't parse entities".
+        assert!(text.contains("\\("), "parens must be escaped for MarkdownV2");
     }
 }
