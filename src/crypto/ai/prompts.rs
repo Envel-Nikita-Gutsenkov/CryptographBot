@@ -151,34 +151,43 @@ pub fn parse_watcher_response(raw: &str) -> WatcherResult {
 /// Builds the Writer (generator) prompt for /patch.
 /// The AI receives a free-text user request and a JSON snapshot of the portfolio,
 /// and must respond with a strict PortfolioPatch JSON object.
-pub fn build_patch_generator_prompt(user_request: &str, portfolio_snapshot: &str) -> String {
+pub fn build_patch_generator_prompt(
+    user_request: &str,
+    portfolio_snapshot: &str,
+    current_date: &str,
+) -> String {
     format!(
-        "You are a precise crypto portfolio data editor. The user gave you a free-text request \
+        "{date}You are a precise crypto portfolio data editor. The user gave you a free-text request \
          to modify their portfolio. Your job is to translate it into a structured JSON patch.\n\n\
          USER REQUEST:\n\"{user_request}\"\n\n\
          CURRENT PORTFOLIO SNAPSHOT (JSON):\n{portfolio_snapshot}\n\n\
          You MUST respond ONLY with a valid JSON object matching this exact schema (no extra text, no markdown):\n\
          {{\
            \"add_purchases\": [\
-             {{\"symbol\": \"BTC\", \"amount\": 0.1, \"cost_usd\": 10000.0, \"wallet_name\": \"ledger\", \"source\": \"binance\", \"notes\": null}}\
+             {{\"symbol\": \"BTC\", \"amount\": 0.1, \"cost_usd\": 10000.0, \"wallet_name\": \"ledger\", \"source\": \"binance\", \"notes\": null, \"date\": \"2026-12-16\"}}\
            ],\
            \"remove_purchase_ids\": [12, 15],\
            \"adjust_holdings\": [\
              {{\"symbol\": \"ETH\", \"wallet_name\": \"exchange\", \"new_amount\": 1.5}}\
            ],\
            \"modify_purchases\": [\
-             {{\"purchase_id\": 3, \"new_amount\": 0.05, \"new_cost_usd\": null, \"new_source\": null, \"new_notes\": null}}\
+             {{\"purchase_id\": 3, \"new_amount\": 0.05, \"new_cost_usd\": null, \"new_source\": null, \"new_notes\": null, \"new_date\": null}}\
            ],\
            \"description\": \"Human-readable summary of what this patch does and why, in the same language the user used.\"\
          }}\n\n\
          RULES:\n\
          - Use ONLY the operations necessary to fulfill the request. If nothing needs to change for a field, leave the array empty.\n\
-         - \"wallet_name\" and \"source\" may be null if unknown or not relevant.\n\
-         - \"cost_usd\" in add_purchases is the TOTAL cost (not per unit). If unknown, estimate or set to 0.\n\
+         - If the snapshot has more than one wallet, ALWAYS set \"wallet_name\" explicitly on add_purchases and adjust_holdings entries, using the exact wallet name from the snapshot. Omitting it makes the system fall back to an arbitrary wallet.\n\
+         - Never double-count a purchase: add_purchases already increases the holding. If you also emit adjust_holdings for the same symbol, its \"new_amount\" MUST be the absolute final balance in that wallet (old wallet balance + added amount). Prefer add_purchases alone; only add adjust_holdings when the user explicitly states a final/absolute balance or asks to roll back.\n\
+         - To set or roll back a balance, use adjust_holdings ALONE with wallet_name and the absolute new_amount. Do not combine it with add_purchases for the same change.\n\
+         - \"wallet_name\" and \"source\" may be null only when the portfolio has a single wallet or the request truly does not identify a wallet.\n\
+         - \"cost_usd\" in add_purchases is the TOTAL cost in USD (not per unit) and must be positive. Never set it to 0 or negative: if a currency conversion is unclear, estimate a reasonable USD total (e.g. current market price × amount) and state the assumption in \"description\".\n\
+         - Dates are optional ISO YYYY-MM-DD: in add_purchases \"date\" is the purchase date, in modify_purchases \"new_date\" changes an existing purchase's date. Resolve relative words (\"today\", \"yesterday\", \"last Friday\") against the current UTC date above; set the field to null when the user does not mention a date. Never invent or guess a date.\n\
          - Never invent purchase IDs; only reference IDs that exist in the snapshot.\n\
          - \"description\" must be in the same language the user wrote their request in.\n\
          - If the user specifies a global portfolio cost or change (e.g., \"I spent $1550 on all crypto\") without specifying which exact coins it applies to, DO NOT leave the patch empty. Instead, mathematically distribute this new total cost proportionally across their EXISTING purchases in the snapshot to make the new total match their requested amount. Use `modify_purchases` to set the `new_cost_usd` for each existing purchase.\n\
-         - Do NOT wrap in markdown. Return ONLY the raw JSON object."
+         - Do NOT wrap in markdown. Return ONLY the raw JSON object.",
+        date = date_header(current_date)
     )
 }
 
@@ -187,32 +196,36 @@ pub fn build_patch_critic_prompt(
     user_request: &str,
     portfolio_snapshot: &str,
     draft_patch: &str,
+    current_date: &str,
 ) -> String {
     format!(
-        "You are a Senior Portfolio Data Auditor. Your job is to verify a proposed portfolio patch \
+        "{date}You are a Senior Portfolio Data Auditor. Your job is to verify a proposed portfolio patch \
          for correctness, safety, and faithfulness to the user's original request.\n\n\
          ORIGINAL USER REQUEST:\n\"{user_request}\"\n\n\
          CURRENT PORTFOLIO SNAPSHOT:\n{portfolio_snapshot}\n\n\
          PROPOSED PATCH (JSON):\n{draft_patch}\n\n\
-          AUDIT CHECKLIST:
-          1. Does the patch faithfully implement ONLY what the user asked for?
-          2. Are any purchase IDs being removed actually present in the snapshot?
-          3. Are amounts/costs numerically reasonable (not negative, not wildly off)?
-          4. Is the description accurate and matches what the patch actually does?
-          5. Is the JSON schema valid and complete?
-
-          RULES FOR WALLETS:
-          - The user is not required to specify a wallet name. If \"wallet_name\" is null or absent in the patch, it is perfectly fine and safe (the system will automatically default it to their active wallet). Do NOT reject the patch for missing or null \"wallet_name\".
-
-          Respond EXACTLY in this JSON format (no extra text):
-          {{\"approved\": true,
-            \"critique\": \"\",
-            \"improved_text\": \"<the final patch JSON here>\"}}
-
-          If the patch is correct, set approved=true and copy the original patch into improved_text.
-          If it has issues, set approved=false, explain in critique, and put your corrected version in improved_text.
-          IMPORTANT: improved_text must contain the raw PortfolioPatch JSON — not wrapped in markdown.
-          Return ONLY valid JSON."
+          VALID SCHEMA: add_purchases items accept symbol, amount, cost_usd, wallet_name, source, notes, date (ISO YYYY-MM-DD); adjust_holdings accept symbol, wallet_name, new_amount; modify_purchases accept purchase_id, new_amount, new_cost_usd, new_source, new_notes, new_date (ISO YYYY-MM-DD). These fields are valid — do not reject them as extra.\n\n\
+          AUDIT CHECKLIST:\n\
+          1. Does the patch faithfully implement ONLY what the user asked for?\n\
+          2. Are any purchase IDs being removed actually present in the snapshot?\n\
+          3. Are amounts/costs numerically reasonable (not negative, not wildly off)?\n\
+          4. Is the description accurate and matches what the patch actually does?\n\
+          5. Is the JSON schema valid and complete?\n\
+          6. WALLET CONSISTENCY: does the patch touch the right wallet? If a purchase of symbol S has no wallet_name while adjust_holdings sets S in a named wallet, treat the add as belonging to that wallet; if it targets a different wallet, that double-counts the buy.\n\
+          7. DOUBLE-COUNTING: add_purchases increments the holding and is applied BEFORE adjust_holdings, which overwrites it with an absolute value. If both touch the same symbol, the only safe combination is: same wallet and new_amount = old balance + added amount. Otherwise remove the redundant operation: keep add_purchases alone, or adjust_holdings alone for a balance rollback.\n\
+          8. DATES: any date/new_date must be valid ISO YYYY-MM-DD and consistent with the request and the current UTC date above (e.g. \"today\" resolves to the current date); null/absent is correct when the user gave no date.\n\n\
+          RULES FOR WALLETS:\n\
+          - Prefer explicit wallet_name when the snapshot has more than one wallet. A null/absent wallet_name is accepted only when there is a single wallet or the request does not identify one; the system then falls back to a named adjust wallet for the same symbol, otherwise to the first wallet.\n\
+          - Never let an add and an adjust for the same symbol land in different wallets: that silently counts the purchase twice.\n\n\
+          Respond EXACTLY in this JSON format (no extra text):\n\
+          {{\"approved\": true,\n\
+            \"critique\": \"\",\n\
+            \"improved_text\": \"<the final patch JSON here>\"}}\n\n\
+          If the patch is correct, set approved=true and copy the original patch into improved_text.\n\
+          If it has issues, set approved=false, explain in critique, and put your corrected version in improved_text.\n\
+          IMPORTANT: improved_text must contain the raw PortfolioPatch JSON — not wrapped in markdown.\n\
+          Return ONLY valid JSON.",
+        date = date_header(current_date)
     )
 }
 
@@ -223,6 +236,18 @@ pub fn build_patch_critic_prompt(
 /// prompt exceeds the provider window, so live prices are never truncated away.
 pub const SUPPLEMENTARY_MARKER: &str =
     "\n\n=== SUPPLEMENTARY LOCAL CONTEXT (trimmed first under token pressure) ===\n";
+
+/// Prompt character budget for the historical free/paid pool. The smallest
+/// provider gate is Groq's ~8000 TPM (~6000 tokens, ~3 chars/token), so the
+/// prompt is capped at ~16k chars (≈5.3k tokens) to keep every generator alive.
+pub const ASK_POOL_PROMPT_CHAR_BUDGET: usize = 16_000;
+
+/// Prompt character budget for the high-priority Command Code DeepSeek Flash
+/// path. It has a much larger context window than the free pool, so keeping
+/// the supplementary local context, fuller news/web blocks and a longer
+/// dialogue history materially improves answer quality. Still bounded so one
+/// /ask cannot eat a large slice of the 10M tokens/month Command Code budget.
+pub const ASK_CC_PROMPT_CHAR_BUDGET: usize = 40_000;
 
 pub fn build_ask_prompt(
     question: &str,
@@ -238,6 +263,41 @@ pub fn build_ask_prompt(
     memory_context: &str,
     preferred_lang: &str,
 ) -> String {
+    build_ask_prompt_with_budget(
+        question,
+        portfolio_context,
+        market_data,
+        market_intel_context,
+        news_context,
+        calendar_context,
+        web_search,
+        current_date,
+        reply_context,
+        ask_history,
+        memory_context,
+        preferred_lang,
+        ASK_POOL_PROMPT_CHAR_BUDGET,
+    )
+}
+
+/// Same as [`build_ask_prompt`] with an explicit character budget. Callers
+/// routing to a large-context provider pass [`ASK_CC_PROMPT_CHAR_BUDGET`]; the
+/// free/paid pool keeps the tight default so Groq generators never 413.
+pub fn build_ask_prompt_with_budget(
+    question: &str,
+    portfolio_context: &str,
+    market_data: &str,
+    market_intel_context: &str,
+    news_context: &str,
+    calendar_context: &str,
+    web_search: &str,
+    current_date: &str,
+    reply_context: Option<&str>,
+    ask_history: Option<&str>,
+    memory_context: &str,
+    preferred_lang: &str,
+    char_budget: usize,
+) -> String {
     let reply_str = match reply_context {
         Some(r) => format!(
             "REPLIED-TO MESSAGE (the user is replying to this — answer ABOUT THIS message, do not restate it):\n\"{r}\"\n\
@@ -246,7 +306,7 @@ pub fn build_ask_prompt(
         None => String::new(),
     };
 
-    let history_str = match ask_history {
+    let mut history_section = match ask_history {
         Some(h) => format!(
             "CONVERSATION HISTORY (previous exchanges, oldest first — keep the dialogue coherent and don't repeat already-given advice):\n{h}\n\n"
         ),
@@ -271,17 +331,14 @@ pub fn build_ask_prompt(
         format!("## \u{1f310} LIVE WEB SEARCH RESULTS (fetched just now — treat as ground truth, prefer them over stale training knowledge):\n{web_search}\n\n")
     };
 
-    // Budget the assembled prompt so it fits the smallest provider context
-    // window (Groq free tier caps at 8000 TPM). The full /ask context can
-    // exceed that (market data + news + web search + history), which made every
-    // Groq generator fail with HTTP 413 and the whole pipeline die. Assemble
-    // the prompt, then progressively truncate the least-critical blocks (web
-    // search -> news -> market data -> on-chain intel) and rebuild until it
-    // fits. The question, portfolio, memory and system instructions are always
-    // kept intact.
-    // ~16k chars ≈ ~5.3k tokens, under the smallest provider gate
-    // (Groq refuses prompts above ~6000 tokens, 3 chars/token).
-    const PROMPT_CHAR_BUDGET: usize = 16_000;
+    // Budget the assembled prompt (`char_budget`) so it fits the target
+    // provider's context window. The free pool's smallest gate is Groq's
+    // ~8000 TPM (~16k chars), while Command Code DeepSeek handles a much larger
+    // prompt (ASK_CC_PROMPT_CHAR_BUDGET) and should keep the richer context.
+    // Under pressure the least-critical blocks are trimmed in order: the
+    // supplementary local tail -> news/calendar/intel/web -> history -> live
+    // market core. The question, portfolio, memory and system instructions are
+    // always kept intact.
     // Split the market block into a protected CORE (portfolio P&L + live quotes
     // + global metrics + strategy) and a SUPPLEMENTARY tail (local-memory
     // trajectory / chart / regime / seasonality) that sits after
@@ -328,7 +385,7 @@ pub fn build_ask_prompt(
          {calendar_section}\
          {web_section}\n\
          {reply_str}\
-         {history_str}\
+         {history_section}\
          USER QUESTION:\n\"{question}\"\n\n\
          Answer the user's question directly, accurately, and thoroughly. \
          If they ask about general news, market situations, or specific coins, leverage the provided news and market data. \
@@ -364,7 +421,7 @@ pub fn build_ask_prompt(
          - You have a huge 32000 character limit, so do not limit yourself.",
         lang_instruction(preferred_lang),
     );
-        if prompt.len() <= PROMPT_CHAR_BUDGET {
+        if prompt.len() <= char_budget {
             return prompt;
         }
         // Over budget.
@@ -379,7 +436,7 @@ pub fn build_ask_prompt(
         //    still has text. It is the freshest, most expensive context and the
         //    one the question asked for. The protected market core is only
         //    trimmed as a last resort, once every softer block is already minimal.
-        let over = prompt.len() - PROMPT_CHAR_BUDGET;
+        let over = prompt.len() - char_budget;
         // Pick the largest SOFT block that can still shrink. News / intel go
         // first, then the fresh web digest, and only as an absolute last resort
         // the protected market core (live quotes + P&L). A block already at the
@@ -406,6 +463,14 @@ pub fn build_ask_prompt(
         }
         if target.is_none() && web_section.len() > SHRINKABLE {
             target = Some(&mut web_section);
+        }
+        if target.is_none() && !history_section.is_empty() {
+            // Dialogue history is older context than the live market data and
+            // the current question. Dropping it whole (rather than truncating
+            // its tail, which would keep the oldest exchanges and lose the
+            // newest) is a clean last soft resort before trimming live quotes.
+            history_section.clear();
+            continue;
         }
         if target.is_none() && market_core.len() > SHRINKABLE {
             target = Some(&mut market_core);
@@ -713,6 +778,121 @@ mod tests {
     }
 
     #[test]
+    fn cc_budget_keeps_supplementary_context_that_pool_drops() {
+        let extra = "е".repeat(9_000);
+        let news = "n".repeat(4_500);
+        let web = "w".repeat(1_500);
+        let market = format!(
+            "CURRENT MARKET DATA:\nQuotes:\n- Symbol: BTC\n  Price_USD: 64254.82\n\n{marker}{extra}",
+            marker = crate::crypto::ai::prompts::SUPPLEMENTARY_MARKER
+        );
+        let args = (
+            "What is the BTC price and what does the local trajectory say?",
+            "PORTFOLIO: 0.1 BTC",
+            market.as_str(),
+            "Derivatives: funding +0.0073%",
+            news.as_str(),
+            "FOMC 2026-12-18",
+            web.as_str(),
+            "2026-12-16",
+        );
+
+        let pool = build_ask_prompt(
+            args.0,
+            args.1,
+            args.2,
+            args.3,
+            args.4,
+            args.5,
+            args.6,
+            args.7,
+            None,
+            None,
+            "",
+            "en",
+        );
+        assert!(
+            pool.len() <= ASK_POOL_PROMPT_CHAR_BUDGET,
+            "pool prompt over budget: {}",
+            pool.len()
+        );
+        // The pool's tight window drops the supplementary tail first.
+        assert!(!pool.contains(&"е".repeat(9_000)));
+        assert!(pool.contains("Price_USD: 64254.82"));
+
+        let cc = build_ask_prompt_with_budget(
+            args.0,
+            args.1,
+            args.2,
+            args.3,
+            args.4,
+            args.5,
+            args.6,
+            args.7,
+            None,
+            None,
+            "",
+            "en",
+            ASK_CC_PROMPT_CHAR_BUDGET,
+        );
+        assert!(
+            cc.len() <= ASK_CC_PROMPT_CHAR_BUDGET,
+            "cc prompt over budget: {}",
+            cc.len()
+        );
+        // Command Code keeps the full context: supplementary local memory,
+        // news and web results all survive (the marker itself is only a
+        // delimiter and is not rendered).
+        assert!(!cc.contains(crate::crypto::ai::prompts::SUPPLEMENTARY_MARKER));
+        assert!(cc.contains(&"е".repeat(9_000)));
+        assert!(cc.contains(&"n".repeat(4_500)));
+        assert!(cc.contains(&"w".repeat(1_500)));
+        assert!(cc.contains("Price_USD: 64254.82"));
+        assert!(cc.contains(args.0));
+        assert!(cc.contains(args.1));
+    }
+
+    #[test]
+    fn cc_budget_drops_history_before_live_quotes_and_stays_bounded() {
+        let market = format!(
+            "CURRENT MARKET DATA:\nQuotes:\n- Symbol: BTC\n  Price_USD: 64254.82\n\n{marker}{tail}",
+            marker = crate::crypto::ai::prompts::SUPPLEMENTARY_MARKER,
+            tail = "e".repeat(25_000)
+        );
+        let history = "User: old question\nAssistant: old answer\n".repeat(1_000);
+        let question = "Should I buy more SOL now?";
+        let portfolio = "PORTFOLIO: 0.5 BTC, 5 ETH";
+
+        let prompt = build_ask_prompt_with_budget(
+            question,
+            portfolio,
+            &market,
+            &"i".repeat(25_000),
+            &"n".repeat(25_000),
+            &"c".repeat(25_000),
+            &"w".repeat(25_000),
+            "2026-12-16",
+            None,
+            Some(&history),
+            "",
+            "en",
+            ASK_CC_PROMPT_CHAR_BUDGET,
+        );
+
+        assert!(
+            prompt.len() <= ASK_CC_PROMPT_CHAR_BUDGET,
+            "cc prompt over budget: {}",
+            prompt.len()
+        );
+        // The question, portfolio and live quote survive; the bulky history is
+        // dropped whole so the newest exchanges are not silently lost.
+        assert!(prompt.contains(question));
+        assert!(prompt.contains(portfolio));
+        assert!(prompt.contains("Price_USD: 64254.82"));
+        assert!(!prompt.contains("CONVERSATION HISTORY"));
+    }
+
+    #[test]
     fn ask_prompt_small_input_is_untouched() {
         let question = "What is the current market sentiment?";
         let portfolio = "PORTFOLIO: 0.1 BTC";
@@ -830,5 +1010,26 @@ mod tests {
         let h = date_header("n/a");
         assert!(h.contains("Current UTC date: n/a"));
         assert!(h.contains("current year is n/a"));
+    }
+
+    #[test]
+    fn patch_prompts_anchor_current_date_and_expose_date_fields() {
+        let date = "2026-12-16";
+        let gen = build_patch_generator_prompt("add SOL today", "{}", date);
+        assert!(
+            gen.starts_with("Current UTC date: 2026-12-16"),
+            "generator prompt must start with the date header: {gen}"
+        );
+        assert!(gen.contains("\"date\""));
+        assert!(gen.contains("\"new_date\""));
+        assert!(gen.contains("Resolve relative words"));
+
+        let critic = build_patch_critic_prompt("add SOL today", "{}", "{}", date);
+        assert!(
+            critic.starts_with("Current UTC date: 2026-12-16"),
+            "critic prompt must start with the date header: {critic}"
+        );
+        assert!(critic.contains("date (ISO YYYY-MM-DD)"));
+        assert!(critic.contains("DATES:"));
     }
 }

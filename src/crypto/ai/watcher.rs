@@ -822,10 +822,7 @@ fn strip_teaser(body: &str) -> String {
     ];
     // ASCII-lowercasing preserves byte offsets, so the cut index stays valid.
     let lower = body.to_ascii_lowercase();
-    let cut = CUT_MARKERS
-        .iter()
-        .filter_map(|m| lower.find(m))
-        .min();
+    let cut = CUT_MARKERS.iter().filter_map(|m| lower.find(m)).min();
     match cut {
         Some(pos) => body[..pos].trim_end().to_string(),
         None => body.trim_end().to_string(),
@@ -867,11 +864,12 @@ fn extract_security_snippet(text: &str) -> Option<String> {
 /// The article headline, recovered from the `"{title}. {body}"` layout used by
 /// the incident builder. Kept short so it does not crowd out the snippet.
 fn security_headline(text: &str) -> String {
-    let head = text
-        .split_once(". ")
-        .map(|(h, _)| h)
-        .unwrap_or(text);
-    head.chars().take(160).collect::<String>().trim().to_string()
+    let head = text.split_once(". ").map(|(h, _)| h).unwrap_or(text);
+    head.chars()
+        .take(160)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Minimum local OHLCV samples (10-min cadence → ~2h of coverage) before the
@@ -1508,10 +1506,7 @@ async fn compose_security_digest(
         {
             let text = text.trim();
             if !text.is_empty() {
-                return format!(
-                    "🚨 <b>Security alert</b>\n\n{}",
-                    model_output_to_html(text)
-                );
+                return format!("🚨 <b>Security alert</b>\n\n{}", model_output_to_html(text));
             }
         }
     }
@@ -1568,8 +1563,9 @@ async fn send_security_alert(
     let detail = extract_security_snippet(corpus)
         .unwrap_or_else(|| "A security incident was reported in the news feed.".into());
     let detail_html = model_output_to_html(&detail);
-    let msg =
-        format!("🚨 <b>AI Market Alert</b>\n\n⚠️ <b>Security incident detected</b>\n\n{detail_html}");
+    let msg = format!(
+        "🚨 <b>AI Market Alert</b>\n\n⚠️ <b>Security incident detected</b>\n\n{detail_html}"
+    );
     info!("Security alert (watcher) for {user_id}: {msg}");
     crate::bot::outbound::record(user_id, "security", &msg);
     if let Err(e) = bot

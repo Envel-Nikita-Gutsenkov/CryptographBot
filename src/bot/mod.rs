@@ -118,60 +118,54 @@ fn build_handler() -> UpdateHandler<anyhow::Error> {
 
     let acl_filter = dptree::entry().filter(
         |update: Update, acl: Arc<AccessControl>, sqlite: Arc<crate::db::SqliteStore>| {
-        // One INFO line per update: without it a silently dropped update looks
-        // identical to a button that was never pressed, which is how the
-        // rich-message callback bug stayed invisible for days.
-        let (kind, data) = match &update.kind {
-            teloxide::types::UpdateKind::Message(_) => ("message", String::new()),
-            teloxide::types::UpdateKind::CallbackQuery(q) => {
-                ("callback", q.data.clone().unwrap_or_default())
-            }
-            teloxide::types::UpdateKind::EditedMessage(_) => ("edited", String::new()),
-            _ => ("other", String::new()),
-        };
-        // Journal EVERY inbound update before dispatch, whether or not the
-        // caller is allowed. This is the single choke point that sees all
-        // commands, free-text questions and button presses, so nothing the
-        // user sends can go unrecorded.
-        if let Some((uid, command, args)) = inbound_journal_fields(&update) {
-            let ctx = serde_json::json!({
-                "update_id": update.id,
-                "update_kind": kind,
-            })
-            .to_string();
-            sqlite.record_journal(
-                uid,
-                "inbound",
-                &command,
-                &args,
-                "",
-                "",
-                None,
-                "",
-                &ctx,
-                "",
-            );
-        }
-        match update.user() {
-            Some(user) => {
-                let allowed = acl.is_allowed(user.id.0);
-                if allowed {
-                    tracing::info!("update {} {kind} user={} data={data:?}", update.id, user.id);
-                } else {
-                    tracing::warn!(
-                        "update {} {kind} user={} REJECTED by ACL data={data:?}",
-                        update.id,
-                        user.id
-                    );
+            // One INFO line per update: without it a silently dropped update looks
+            // identical to a button that was never pressed, which is how the
+            // rich-message callback bug stayed invisible for days.
+            let (kind, data) = match &update.kind {
+                teloxide::types::UpdateKind::Message(_) => ("message", String::new()),
+                teloxide::types::UpdateKind::CallbackQuery(q) => {
+                    ("callback", q.data.clone().unwrap_or_default())
                 }
-                allowed
+                teloxide::types::UpdateKind::EditedMessage(_) => ("edited", String::new()),
+                _ => ("other", String::new()),
+            };
+            // Journal EVERY inbound update before dispatch, whether or not the
+            // caller is allowed. This is the single choke point that sees all
+            // commands, free-text questions and button presses, so nothing the
+            // user sends can go unrecorded.
+            if let Some((uid, command, args)) = inbound_journal_fields(&update) {
+                let ctx = serde_json::json!({
+                    "update_id": update.id,
+                    "update_kind": kind,
+                })
+                .to_string();
+                sqlite.record_journal(uid, "inbound", &command, &args, "", "", None, "", &ctx, "");
             }
-            None => {
-                tracing::warn!("update {} {kind} has no user — dropped", update.id);
-                false
+            match update.user() {
+                Some(user) => {
+                    let allowed = acl.is_allowed(user.id.0);
+                    if allowed {
+                        tracing::info!(
+                            "update {} {kind} user={} data={data:?}",
+                            update.id,
+                            user.id
+                        );
+                    } else {
+                        tracing::warn!(
+                            "update {} {kind} user={} REJECTED by ACL data={data:?}",
+                            update.id,
+                            user.id
+                        );
+                    }
+                    allowed
+                }
+                None => {
+                    tracing::warn!("update {} {kind} has no user — dropped", update.id);
+                    false
+                }
             }
-        }
-    });
+        },
+    );
 
     let commands = teloxide::filter_command::<Command, _>()
         .branch(case![Command::Start].endpoint(handle_start))
@@ -268,8 +262,10 @@ fn build_handler() -> UpdateHandler<anyhow::Error> {
                 .endpoint(handle_sniper_cb),
         )
         .branch(
-            dptree::filter(|q: CallbackQuery| q.data.as_deref().unwrap_or("").starts_with("learn:"))
-                .endpoint(handlers::learn::handle_learn_callback),
+            dptree::filter(|q: CallbackQuery| {
+                q.data.as_deref().unwrap_or("").starts_with("learn:")
+            })
+            .endpoint(handlers::learn::handle_learn_callback),
         )
         .branch(
             dptree::filter(|q: CallbackQuery| q.data.as_deref().unwrap_or("").starts_with("long:"))
@@ -495,7 +491,9 @@ const HELP_PART3: &str = "📊 <b>Trading (commander mode)</b>\n\
 async fn handle_help(bot: Bot, msg: Message) -> anyhow::Result<()> {
     let last = [HELP_PART1, HELP_PART2, HELP_PART3].len() - 1;
     for (i, part) in [HELP_PART1, HELP_PART2, HELP_PART3].iter().enumerate() {
-        let mut req = bot.send_message(msg.chat.id, *part).parse_mode(ParseMode::Html);
+        let mut req = bot
+            .send_message(msg.chat.id, *part)
+            .parse_mode(ParseMode::Html);
         if i == last {
             req = req.reply_markup(help_keyboard());
         }
@@ -2000,12 +1998,55 @@ async fn handle_text(
 /// Canonical command words (without the leading slash) used to offer a
 /// "did you mean /X?" hint when the user mistypes a command (`/tack`, `/di[`).
 const KNOWN_COMMAND_WORDS: &[&str] = &[
-    "start", "b", "help", "price", "long", "top", "portfolio", "pnl", "distribution",
-    "add", "move", "history", "wallet", "alert", "convert", "watchlist", "correct", "adjust",
-    "invested", "backup", "restore", "advice", "ai", "patch", "ask", "forecast", "dip",
-    "sniper", "bottom", "analyze", "decide", "memo", "goal", "plan", "news", "trade", "tradetask",
-    "task", "stats", "fng", "settings", "model", "aihealth", "allow", "revoke", "reset",
-    "acl", "cancel", "ver",
+    "start",
+    "b",
+    "help",
+    "price",
+    "long",
+    "top",
+    "portfolio",
+    "pnl",
+    "distribution",
+    "add",
+    "move",
+    "history",
+    "wallet",
+    "alert",
+    "convert",
+    "watchlist",
+    "correct",
+    "adjust",
+    "invested",
+    "backup",
+    "restore",
+    "advice",
+    "ai",
+    "patch",
+    "ask",
+    "forecast",
+    "dip",
+    "sniper",
+    "bottom",
+    "analyze",
+    "decide",
+    "memo",
+    "goal",
+    "plan",
+    "news",
+    "trade",
+    "tradetask",
+    "task",
+    "stats",
+    "fng",
+    "settings",
+    "model",
+    "aihealth",
+    "allow",
+    "revoke",
+    "reset",
+    "acl",
+    "cancel",
+    "ver",
 ];
 
 /// Suggest the closest known command for a mistyped one. Returns `None` when it

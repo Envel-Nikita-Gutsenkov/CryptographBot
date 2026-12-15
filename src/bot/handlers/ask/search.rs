@@ -237,19 +237,26 @@ pub async fn run_search_cli(query: &str) -> anyhow::Result<()> {
     let gemini_key = std::env::var("GEMINI_API_KEY").unwrap_or_default();
 
     println!("\n== 1. PLANNER (cheap watcher model) ==");
-    let planned = plan_web_search(
+    let decision = plan_web_search(
         &client,
         &gemini_key,
         query,
         &std::collections::HashSet::new(),
     )
     .await;
-    let search_queries: Vec<String> = if !planned.is_empty() {
-        println!("Decision: SEARCH -> {:?}", planned);
-        planned
-    } else {
-        println!("Decision: NO_SEARCH (or all planner models failed)");
-        return Ok(());
+    let search_queries: Vec<String> = match decision {
+        PlanDecision::Search(q) => {
+            println!("Decision: SEARCH -> {:?}", q);
+            q
+        }
+        PlanDecision::NoSearch => {
+            println!("Decision: NO_SEARCH");
+            return Ok(());
+        }
+        PlanDecision::Unavailable => {
+            println!("Decision: planner unavailable");
+            return Ok(());
+        }
     };
 
     println!("\n== 2. SEARCH DISPATCH ==");
@@ -300,18 +307,32 @@ pub async fn run_search_cli(query: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Outcome of the web-search planner call. Keeping `NoSearch` distinct from
+/// `Unavailable` matters: the pipeline used to treat both as an empty query list
+/// and then fell back to a keyword search, so a definitive `NO_SEARCH` still
+/// triggered a live search plus summarizer AI calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanDecision {
+    /// Planner produced usable queries.
+    Search(Vec<String>),
+    /// Planner explicitly decided the question needs no web data.
+    NoSearch,
+    /// Planner failed, timed out or produced unusable output.
+    Unavailable,
+}
+
 /// Cheap "watcher"-tier models decide whether the question needs fresh web
 /// data and, if so, what to search for (up to 3 sub-topic queries). Fail-safe:
 /// tries up to 2 different planner models; a definitive NO_SEARCH answers
 /// immediately, garbage or errors just move to the next model, and if all fail
-/// we return an empty vec so the caller falls back to a composed keyword query
+/// we return `Unavailable` so the caller falls back to a composed keyword query
 /// (or proceeds without search).
 pub(crate) async fn plan_web_search(
     client: &reqwest::Client,
     gemini_key: &str,
     question: &str,
     detected: &std::collections::HashSet<String>,
-) -> Vec<String> {
+) -> PlanDecision {
     let models = crate::crypto::ai::pools::get_available_models(Some("watcher"));
     let coins = if detected.is_empty() {
         "none".to_string()
@@ -359,19 +380,20 @@ pub(crate) async fn plan_web_search(
                 let lower = text.to_lowercase();
                 if lower.contains("no_search") {
                     // Definitive decision — the question can be answered from
-                    // context/knowledge; don't burn more planner calls.
-                    return vec![];
+                    // context/knowledge; don't burn more planner calls or a
+                    // search + summarizer pass.
+                    return PlanDecision::NoSearch;
                 }
                 let queries = crate::crypto::ai::search::parse_search_requests(&text);
                 if !queries.is_empty() {
-                    return queries;
+                    return PlanDecision::Search(queries);
                 }
                 // Unusable output — try the next planner model.
             }
             _ => continue, // error or timeout — try the next planner model
         }
     }
-    vec![]
+    PlanDecision::Unavailable
 }
 
 /// Questions that need up-to-date information: product picks, comparisons,

@@ -1,4 +1,5 @@
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use teloxide::{prelude::*, types::ParseMode};
 
@@ -11,7 +12,10 @@ use crate::{
     },
     db::Store,
     format::fmt_usd_signed,
-    models::{PaidCurrency, PendingPatch, Portfolio, PortfolioPatch, Purchase},
+    models::{
+        HoldingAdjust, NewPurchase, PaidCurrency, PendingPatch, Portfolio, PortfolioPatch,
+        Purchase, WalletKind,
+    },
 };
 
 /// In-memory store for pending patches awaiting user approval.
@@ -37,6 +41,37 @@ async fn call_fallback_models(
 ) -> anyhow::Result<String> {
     use crate::crypto::ai::providers::call_any_model;
 
+    // Manual /patch always tries Command Code DeepSeek Flash first, then falls
+    // back to the existing preferred + pool models on any failure.
+    if crate::crypto::ai::commandcode::is_configured() {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            crate::crypto::ai::commandcode::complete(
+                crate::crypto::ai::commandcode::Purpose::Patch,
+                prompt,
+                None,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(comp)) if !comp.text.trim().is_empty() => {
+                tracing::info!(
+                    "Patch: CommandCode answered via {} ({} tokens, {} cached)",
+                    comp.model,
+                    comp.tokens,
+                    comp.cached_tokens
+                );
+                return Ok(comp.text.trim().to_string());
+            }
+            Ok(Err(e)) => tracing::warn!(
+                "Patch: CommandCode failed ({}); falling back to pool",
+                crate::format::redact_secrets(&e.to_string())
+            ),
+            Err(_) => tracing::warn!("Patch: CommandCode timed out; falling back to pool"),
+            _ => {}
+        }
+    }
+
     let mut candidates = Vec::new();
     if let Some(pref) = preferred_model {
         candidates.push(pref.to_string());
@@ -54,6 +89,17 @@ async fn call_fallback_models(
     for model_id in candidates {
         tracing::info!("Trying AI model: {}", model_id);
         match call_any_model(client, &config.gemini_api_key, &model_id, prompt, None).await {
+            Ok(res) if res.trim().is_empty() => {
+                // Some providers return an empty completion instead of an error.
+                // Treat it as a failed attempt and try the next model instead of
+                // handing "" to the JSON parser (which produced the confusing
+                // "model occasionally returns an empty answer" reply).
+                tracing::warn!(
+                    "AI model {} returned an empty answer; trying next",
+                    model_id
+                );
+                last_err = anyhow::anyhow!("model {model_id} returned an empty answer");
+            }
             Ok(res) => {
                 tracing::info!("AI model {} succeeded!", model_id);
                 return Ok(res);
@@ -137,6 +183,530 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Treat empty/placeholder wallet names emitted by the model as absent.
+fn clean_wallet_name(name: Option<&str>) -> Option<&str> {
+    let trimmed = name?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "?" | "unknown" | "null" | "none" | "n/a" | "-" | "—"
+    ) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Finds a wallet by its label or exchange name (case-insensitive). Exchange
+/// matching only succeeds when unambiguous, because several wallets can live
+/// on the same exchange.
+fn find_wallet_id_by_name(portfolio: &Portfolio, name: &str) -> Option<u64> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(w) = portfolio
+        .wallets
+        .iter()
+        .find(|w| w.name.eq_ignore_ascii_case(name))
+    {
+        return Some(w.id);
+    }
+    let mut matches = portfolio.wallets.iter().filter(|w| {
+        w.exchange
+            .as_deref()
+            .map(|e| e.eq_ignore_ascii_case(name))
+            .unwrap_or(false)
+    });
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        Some(first.id)
+    } else {
+        None
+    }
+}
+
+fn find_explicit_wallet_id(portfolio: &Portfolio, name: Option<&str>) -> Option<u64> {
+    find_wallet_id_by_name(portfolio, clean_wallet_name(name)?)
+}
+
+fn unique_id(ids: impl Iterator<Item = u64>) -> Option<u64> {
+    let mut iter = ids;
+    let first = iter.next()?;
+    if iter.all(|id| id == first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn unique_wallet_id_by_kind(portfolio: &Portfolio, kind: WalletKind) -> Option<u64> {
+    unique_id(
+        portfolio
+            .wallets
+            .iter()
+            .filter(|w| w.kind == kind)
+            .map(|w| w.id),
+    )
+}
+
+/// Infers a wallet from the purchase `source` (e.g. "Binance" or "Exchange").
+/// Only returns a wallet when the match is unique.
+fn find_wallet_id_from_source(portfolio: &Portfolio, source: Option<&str>) -> Option<u64> {
+    let source = source?.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let lower = source.to_ascii_lowercase();
+    if matches!(lower.as_str(), "?" | "unknown" | "null" | "none" | "n/a") {
+        return None;
+    }
+    if let Some(id) = find_wallet_id_by_name(portfolio, source) {
+        return Some(id);
+    }
+
+    let mut substring_ids = Vec::new();
+    for w in &portfolio.wallets {
+        let name_hit = !w.name.trim().is_empty() && lower.contains(&w.name.to_lowercase());
+        let exchange_hit = w
+            .exchange
+            .as_deref()
+            .map(|e| !e.trim().is_empty() && lower.contains(&e.to_lowercase()))
+            .unwrap_or(false);
+        if (name_hit || exchange_hit) && !substring_ids.contains(&w.id) {
+            substring_ids.push(w.id);
+        }
+    }
+    if substring_ids.len() == 1 {
+        return Some(substring_ids[0]);
+    }
+
+    if lower.contains("exchange") || lower.contains("бирж") {
+        return unique_wallet_id_by_kind(portfolio, WalletKind::Exchange);
+    }
+    if lower.contains("cold") || lower.contains("ledger") {
+        return unique_wallet_id_by_kind(portfolio, WalletKind::Cold);
+    }
+    if lower.contains("hot") {
+        return unique_wallet_id_by_kind(portfolio, WalletKind::Hot);
+    }
+    None
+}
+
+fn add_explicit_wallet_id(portfolio: &Portfolio, new_p: &NewPurchase) -> Option<u64> {
+    find_explicit_wallet_id(portfolio, new_p.wallet_name.as_deref())
+        .or_else(|| find_wallet_id_from_source(portfolio, new_p.source.as_deref()))
+}
+
+fn adjust_explicit_wallet_id(portfolio: &Portfolio, adj: &HoldingAdjust) -> Option<u64> {
+    find_explicit_wallet_id(portfolio, adj.wallet_name.as_deref())
+}
+
+/// Resolves the wallet an `add_purchases` entry will land in.
+///
+/// Priority: explicit wallet name -> source hint -> wallet named by an
+/// `adjust_holdings` entry for the same symbol -> the unique wallet already
+/// holding that symbol -> first wallet.
+///
+/// The adjust-wallet step matters because the model often emits "add N X"
+/// together with "set wallet to old+N" (a purchase plus the resulting absolute
+/// balance). Sending the add to a different wallet double-counts the buy: the
+/// real Dec-2026 ETH case turned 2.0288 ETH into 2.4326 instead of 2.2307.
+fn resolve_add_wallet_id(
+    portfolio: &Portfolio,
+    patch: &PortfolioPatch,
+    new_p: &NewPurchase,
+) -> u64 {
+    if let Some(id) = add_explicit_wallet_id(portfolio, new_p) {
+        return id;
+    }
+
+    if let Some(id) = unique_id(
+        patch
+            .adjust_holdings
+            .iter()
+            .filter(|a| a.symbol.eq_ignore_ascii_case(&new_p.symbol))
+            .filter_map(|a| adjust_explicit_wallet_id(portfolio, a)),
+    ) {
+        return id;
+    }
+
+    if let Some(id) = unique_id(
+        portfolio
+            .holdings
+            .iter()
+            .filter(|h| h.symbol.eq_ignore_ascii_case(&new_p.symbol))
+            .map(|h| h.wallet_id),
+    ) {
+        return id;
+    }
+
+    portfolio.wallets.first().map(|w| w.id).unwrap_or(1)
+}
+
+/// Resolves the wallet an `adjust_holdings` entry targets.
+///
+/// Priority: explicit wallet name -> wallet named/sourced by an `add_purchases`
+/// entry for the same symbol -> first holding of that symbol -> first wallet.
+fn resolve_adjust_wallet_id(
+    portfolio: &Portfolio,
+    patch: &PortfolioPatch,
+    adj: &HoldingAdjust,
+) -> u64 {
+    if let Some(id) = adjust_explicit_wallet_id(portfolio, adj) {
+        return id;
+    }
+
+    if let Some(id) = unique_id(
+        patch
+            .add_purchases
+            .iter()
+            .filter(|p| p.symbol.eq_ignore_ascii_case(&adj.symbol))
+            .filter_map(|p| add_explicit_wallet_id(portfolio, p)),
+    ) {
+        return id;
+    }
+
+    portfolio
+        .holdings
+        .iter()
+        .find(|h| h.symbol.eq_ignore_ascii_case(&adj.symbol))
+        .map(|h| h.wallet_id)
+        .unwrap_or_else(|| portfolio.wallets.first().map(|w| w.id).unwrap_or(1))
+}
+
+fn wallet_label(portfolio: &Portfolio, wallet_id: u64) -> Option<String> {
+    portfolio
+        .wallets
+        .iter()
+        .find(|w| w.id == wallet_id)
+        .map(|w| w.name.clone())
+}
+
+fn holding_amount_for(portfolio: &Portfolio, wallet_id: u64, symbol: &str) -> f64 {
+    portfolio
+        .holdings
+        .iter()
+        .find(|h| h.wallet_id == wallet_id && h.symbol.eq_ignore_ascii_case(symbol))
+        .map(|h| h.amount)
+        .unwrap_or(0.0)
+}
+
+/// Show the wallet a patch will actually write to. If the model requested a
+/// name that could not be matched, mention it so the fallback is visible.
+fn wallet_display(portfolio: &Portfolio, explicit: Option<&str>, resolved_id: u64) -> String {
+    let resolved = wallet_label(portfolio, resolved_id).unwrap_or_else(|| "?".to_string());
+    match clean_wallet_name(explicit) {
+        Some(name) if !name.eq_ignore_ascii_case(&resolved) => {
+            format!("{resolved} (requested: {name})")
+        }
+        _ => resolved,
+    }
+}
+
+fn approx_equal(a: f64, b: f64) -> bool {
+    let scale = a.abs().max(b.abs()).max(1.0);
+    (a - b).abs() <= scale * 1e-6
+}
+
+/// Deterministically cleans and de-duplicates a model-generated patch:
+/// uppercase/trim symbols, drop placeholder wallet names, collapse duplicate
+/// adds, and keep only the last adjust per (symbol, resolved wallet) and the
+/// last modify per purchase id. Returns how many entries were changed/dropped.
+fn normalize_patch(patch: &mut PortfolioPatch, portfolio: &Portfolio) -> usize {
+    let mut changed = 0;
+
+    for p in &mut patch.add_purchases {
+        let symbol = p.symbol.trim().to_uppercase();
+        if symbol != p.symbol {
+            p.symbol = symbol;
+            changed += 1;
+        }
+        let cleaned = clean_wallet_name(p.wallet_name.as_deref()).map(|s| s.to_string());
+        if cleaned != p.wallet_name {
+            p.wallet_name = cleaned;
+            changed += 1;
+        }
+    }
+    for a in &mut patch.adjust_holdings {
+        let symbol = a.symbol.trim().to_uppercase();
+        if symbol != a.symbol {
+            a.symbol = symbol;
+            changed += 1;
+        }
+        let cleaned = clean_wallet_name(a.wallet_name.as_deref()).map(|s| s.to_string());
+        if cleaned != a.wallet_name {
+            a.wallet_name = cleaned;
+            changed += 1;
+        }
+    }
+
+    let mut seen_removals = HashSet::new();
+    let before = patch.remove_purchase_ids.len();
+    patch
+        .remove_purchase_ids
+        .retain(|id| seen_removals.insert(*id));
+    changed += before - patch.remove_purchase_ids.len();
+
+    let mut seen_adds = HashSet::new();
+    let before = patch.add_purchases.len();
+    let mut kept_adds = Vec::with_capacity(before);
+    for p in &patch.add_purchases {
+        let key = (
+            p.symbol.clone(),
+            p.amount.to_bits(),
+            p.cost_usd.to_bits(),
+            resolve_add_wallet_id(portfolio, patch, p),
+            p.source
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default(),
+            p.date
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        );
+        if seen_adds.insert(key) {
+            kept_adds.push(p.clone());
+        }
+    }
+    changed += before - kept_adds.len();
+    patch.add_purchases = kept_adds;
+
+    let before = patch.adjust_holdings.len();
+    let mut seen_adjusts = HashSet::new();
+    let mut kept_adjusts = Vec::with_capacity(before);
+    for a in patch.adjust_holdings.iter().rev() {
+        let wallet_id = resolve_adjust_wallet_id(portfolio, patch, a);
+        if seen_adjusts.insert((a.symbol.clone(), wallet_id)) {
+            kept_adjusts.push(a.clone());
+        }
+    }
+    kept_adjusts.reverse();
+    changed += before - kept_adjusts.len();
+    patch.adjust_holdings = kept_adjusts;
+
+    let before = patch.modify_purchases.len();
+    let mut seen_modifies = HashSet::new();
+    let mut kept_modifies = Vec::with_capacity(before);
+    for m in patch.modify_purchases.iter().rev() {
+        if seen_modifies.insert(m.purchase_id) {
+            kept_modifies.push(m.clone());
+        }
+    }
+    kept_modifies.reverse();
+    changed += before - kept_modifies.len();
+    patch.modify_purchases = kept_modifies;
+
+    changed
+}
+
+/// Detects patches that are likely to corrupt balances even though they parse
+/// as valid JSON. These warnings are fed back to the model for a retry and are
+/// always shown in the confirmation preview.
+fn patch_warnings(patch: &PortfolioPatch, portfolio: &Portfolio) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    for p in &patch.add_purchases {
+        if let Some(name) = clean_wallet_name(p.wallet_name.as_deref()) {
+            if find_explicit_wallet_id(portfolio, Some(name)).is_none() {
+                let id = resolve_add_wallet_id(portfolio, patch, p);
+                let target = wallet_label(portfolio, id).unwrap_or_else(|| "?".to_string());
+                warnings.push(format!(
+                    "Add {}: wallet \"{}\" was not found; it will go to \"{}\".",
+                    p.symbol, name, target
+                ));
+            }
+        } else if add_explicit_wallet_id(portfolio, p).is_none() && portfolio.wallets.len() > 1 {
+            let via_adjust = unique_id(
+                patch
+                    .adjust_holdings
+                    .iter()
+                    .filter(|a| a.symbol.eq_ignore_ascii_case(&p.symbol))
+                    .filter_map(|a| adjust_explicit_wallet_id(portfolio, a)),
+            )
+            .is_some();
+            let unique_holding = unique_id(
+                portfolio
+                    .holdings
+                    .iter()
+                    .filter(|h| h.symbol.eq_ignore_ascii_case(&p.symbol))
+                    .map(|h| h.wallet_id),
+            )
+            .is_some();
+            if !via_adjust && !unique_holding {
+                let id = resolve_add_wallet_id(portfolio, patch, p);
+                let target = wallet_label(portfolio, id).unwrap_or_else(|| "?".to_string());
+                warnings.push(format!(
+                    "Add {}: wallet not specified and cannot be resolved uniquely; it will go to \"{}\". Set wallet_name explicitly.",
+                    p.symbol, target
+                ));
+            }
+        }
+    }
+    for a in &patch.adjust_holdings {
+        if let Some(name) = clean_wallet_name(a.wallet_name.as_deref()) {
+            if find_explicit_wallet_id(portfolio, Some(name)).is_none() {
+                let id = resolve_adjust_wallet_id(portfolio, patch, a);
+                let target = wallet_label(portfolio, id).unwrap_or_else(|| "?".to_string());
+                warnings.push(format!(
+                    "Adjust {}: wallet \"{}\" was not found; it will modify \"{}\".",
+                    a.symbol, name, target
+                ));
+            }
+        } else if adjust_explicit_wallet_id(portfolio, a).is_none() && portfolio.wallets.len() > 1 {
+            let via_add = unique_id(
+                patch
+                    .add_purchases
+                    .iter()
+                    .filter(|p| p.symbol.eq_ignore_ascii_case(&a.symbol))
+                    .filter_map(|p| add_explicit_wallet_id(portfolio, p)),
+            )
+            .is_some();
+            let unique_holding = unique_id(
+                portfolio
+                    .holdings
+                    .iter()
+                    .filter(|h| h.symbol.eq_ignore_ascii_case(&a.symbol))
+                    .map(|h| h.wallet_id),
+            )
+            .is_some();
+            if !via_add && !unique_holding {
+                let id = resolve_adjust_wallet_id(portfolio, patch, a);
+                let target = wallet_label(portfolio, id).unwrap_or_else(|| "?".to_string());
+                warnings.push(format!(
+                    "Adjust {}: wallet not specified and cannot be resolved uniquely; it will modify \"{}\". Set wallet_name explicitly.",
+                    a.symbol, target
+                ));
+            }
+        }
+    }
+
+    for adj in &patch.adjust_holdings {
+        let matching_adds: Vec<&NewPurchase> = patch
+            .add_purchases
+            .iter()
+            .filter(|p| p.symbol.eq_ignore_ascii_case(&adj.symbol))
+            .collect();
+        if matching_adds.is_empty() {
+            continue;
+        }
+
+        let adj_wallet = resolve_adjust_wallet_id(portfolio, patch, adj);
+        let adj_label =
+            wallet_label(portfolio, adj_wallet).unwrap_or_else(|| format!("wallet#{adj_wallet}"));
+
+        let mut add_wallets = Vec::new();
+        for p in &matching_adds {
+            let id = resolve_add_wallet_id(portfolio, patch, p);
+            if !add_wallets.contains(&id) {
+                add_wallets.push(id);
+            }
+        }
+        for add_wallet in add_wallets {
+            if add_wallet != adj_wallet {
+                let add_label = wallet_label(portfolio, add_wallet)
+                    .unwrap_or_else(|| format!("wallet#{add_wallet}"));
+                warnings.push(format!(
+                    "{}: the purchase adds to wallet \"{}\" but the balance adjust targets \"{}\". This can double-count; use the same wallet or remove one operation.",
+                    adj.symbol, add_label, adj_label
+                ));
+            }
+        }
+
+        let added_same_wallet: f64 = matching_adds
+            .iter()
+            .filter(|p| resolve_add_wallet_id(portfolio, patch, p) == adj_wallet)
+            .map(|p| p.amount)
+            .sum();
+        if added_same_wallet > 0.0 {
+            let old = holding_amount_for(portfolio, adj_wallet, &adj.symbol);
+            if approx_equal(adj.new_amount, old + 2.0 * added_same_wallet) {
+                warnings.push(format!(
+                    "{}: adjust balance {:.6} equals current {:.6} + twice the added {:.6}; this would double-count the purchase. Use current + added once or remove the adjust.",
+                    adj.symbol, adj.new_amount, old, added_same_wallet
+                ));
+            } else if approx_equal(adj.new_amount, old) {
+                warnings.push(format!(
+                    "{}: adjust balance {:.6} equals the current balance, which would erase the added purchase in the same patch. Use current + added or remove the adjust.",
+                    adj.symbol, adj.new_amount
+                ));
+            }
+        }
+    }
+
+    warnings
+}
+
+/// Stable hash of the portfolio state that a patch preview was built from.
+/// Uses only canonical fields (never HashMap iteration order), so an unrelated
+/// read does not change it while any balance/wallet/purchase edit does.
+fn portfolio_fingerprint(portfolio: &Portfolio) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+
+    let mut purchases: Vec<(u64, String, u64, u64, i64, String, Option<String>)> = portfolio
+        .purchases
+        .iter()
+        .map(|p| {
+            (
+                p.id,
+                p.symbol.to_uppercase(),
+                p.amount.to_bits(),
+                p.cost_usd.to_bits(),
+                p.date.timestamp_millis(),
+                p.source.clone(),
+                p.notes.clone(),
+            )
+        })
+        .collect();
+    purchases.sort();
+    purchases.hash(&mut hasher);
+
+    let mut wallets: Vec<(u64, String, String, Option<String>)> = portfolio
+        .wallets
+        .iter()
+        .map(|w| {
+            (
+                w.id,
+                w.name.to_lowercase(),
+                format!("{:?}", w.kind),
+                w.exchange.as_ref().map(|e| e.to_lowercase()),
+            )
+        })
+        .collect();
+    wallets.sort();
+    wallets.hash(&mut hasher);
+
+    let mut holdings: Vec<(u64, String, u64, usize)> = portfolio
+        .holdings
+        .iter()
+        .map(|h| {
+            (
+                h.wallet_id,
+                h.symbol.to_uppercase(),
+                h.amount.to_bits(),
+                h.corrections.len(),
+            )
+        })
+        .collect();
+    holdings.sort();
+    holdings.hash(&mut hasher);
+
+    (
+        portfolio.next_purchase_id,
+        portfolio.next_wallet_id,
+        portfolio.next_holding_id,
+    )
+        .hash(&mut hasher);
+
+    hasher.finish()
+}
+
 /// `cost_usd` on a purchase is the **total** paid, not a unit price. The old
 /// summary printed it as `SYM 4.7 @ $333.33`, which reads as a $333/SOL unit
 /// price; label the total explicitly and derive the per-unit figure.
@@ -148,11 +718,18 @@ fn unit_price_label(amount: f64, cost_usd: f64) -> String {
     }
 }
 
-fn format_patch_summary(patch: &PortfolioPatch, portfolio: &Portfolio) -> String {
+fn format_patch_summary(
+    patch: &PortfolioPatch,
+    portfolio: &Portfolio,
+    warnings: &[String],
+) -> String {
     let mut lines = Vec::new();
 
     for p in &patch.add_purchases {
-        let wallet = p.wallet_name.as_deref().unwrap_or("?");
+        // Show the wallet the patch will actually write to, not a bare "?":
+        // silent fallbacks are how a purchase once landed in the wrong wallet.
+        let wallet_id = resolve_add_wallet_id(portfolio, patch, p);
+        let wallet = wallet_display(portfolio, p.wallet_name.as_deref(), wallet_id);
         let source = p.source.as_deref().unwrap_or("—");
         lines.push(format!(
             "➕ <b>Add</b>: {} {} for {} ({}) (wallet: {}, source: {})",
@@ -160,7 +737,7 @@ fn format_patch_summary(patch: &PortfolioPatch, portfolio: &Portfolio) -> String
             p.amount,
             fmt_usd_signed(p.cost_usd),
             unit_price_label(p.amount, p.cost_usd),
-            html_escape(wallet),
+            html_escape(&wallet),
             html_escape(source)
         ));
     }
@@ -184,12 +761,13 @@ fn format_patch_summary(patch: &PortfolioPatch, portfolio: &Portfolio) -> String
     }
 
     for adj in &patch.adjust_holdings {
-        let wallet = adj.wallet_name.as_deref().unwrap_or("?");
+        let wallet_id = resolve_adjust_wallet_id(portfolio, patch, adj);
+        let wallet = wallet_display(portfolio, adj.wallet_name.as_deref(), wallet_id);
         lines.push(format!(
             "✏️ <b>Adjust balance</b>: {} → {:.6} (wallet: {})",
             html_escape(&adj.symbol),
             adj.new_amount,
-            html_escape(wallet)
+            html_escape(&wallet)
         ));
     }
 
@@ -211,10 +789,24 @@ fn format_patch_summary(patch: &PortfolioPatch, portfolio: &Portfolio) -> String
         ));
     }
 
+    let warnings_section = if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n⚠️ <b>Check before applying:</b>\n{}",
+            warnings
+                .iter()
+                .map(|w| format!("• {}", html_escape(w)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+
     format!(
-        "🔄 <b>AI Portfolio Patch</b> — {} change(s)\n\n{}\n\n<i>Reason: \"{}\"</i>",
+        "🔄 <b>AI Portfolio Patch</b> — {} change(s)\n\n{}{}\n\n<i>Reason: \"{}\"</i>",
         patch.change_count(),
         lines.join("\n"),
+        warnings_section,
         html_escape(&patch.description)
     )
 }
@@ -270,17 +862,7 @@ fn apply_patch(portfolio: &mut Portfolio, patch: &PortfolioPatch) {
     // 3. Add purchases + holdings
     for new_p in &patch.add_purchases {
         let id = portfolio.alloc_purchase_id();
-        let wallet_id = new_p
-            .wallet_name
-            .as_deref()
-            .and_then(|name| {
-                portfolio
-                    .wallets
-                    .iter()
-                    .find(|w| w.name.eq_ignore_ascii_case(name))
-            })
-            .map(|w| w.id)
-            .unwrap_or_else(|| portfolio.wallets.first().map(|w| w.id).unwrap_or(1));
+        let wallet_id = resolve_add_wallet_id(portfolio, patch, new_p);
 
         portfolio.purchases.push(Purchase {
             id,
@@ -309,24 +891,7 @@ fn apply_patch(portfolio: &mut Portfolio, patch: &PortfolioPatch) {
 
     // 4. Adjust holdings
     for adj in &patch.adjust_holdings {
-        let wallet_id = adj
-            .wallet_name
-            .as_deref()
-            .and_then(|name| {
-                portfolio
-                    .wallets
-                    .iter()
-                    .find(|w| w.name.eq_ignore_ascii_case(name))
-            })
-            .map(|w| w.id)
-            .or_else(|| {
-                portfolio
-                    .holdings
-                    .iter()
-                    .find(|h| h.symbol.eq_ignore_ascii_case(&adj.symbol))
-                    .map(|h| h.wallet_id)
-            })
-            .unwrap_or_else(|| portfolio.wallets.first().map(|w| w.id).unwrap_or(1));
+        let wallet_id = resolve_adjust_wallet_id(portfolio, patch, adj);
 
         let h = portfolio.holding_mut(wallet_id, &adj.symbol.to_uppercase());
         let old = h.amount;
@@ -402,6 +967,7 @@ pub async fn handle_patch_cmd(
         .await?;
 
     let preferred_model = store.read(user_id, |p| p.settings.ai_model_override.clone());
+    let current_date = chrono::Utc::now().format("%Y-%m-%d").to_string();
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -416,16 +982,18 @@ pub async fn handle_patch_cmd(
 
     for attempt in 1..=3 {
         let gen_prompt = if attempt == 1 {
-            build_patch_generator_prompt(&user_request, &portfolio_snapshot)
+            build_patch_generator_prompt(&user_request, &portfolio_snapshot, &current_date)
         } else {
+            // Keep the full schema/rules on retries. The old retry prompt only
+            // had the error plus the request, so a model that failed once was
+            // asked to "fix it" without being told what a valid patch looks
+            // like - it often answered with an empty object again.
             format!(
                 "Your previous attempt to generate a portfolio patch failed.\n\
                  The Critic or Parser provided this feedback:\n{}\n\n\
-                 Please fix the issues and generate the patch again. \
-                 Return ONLY the valid JSON object.\n\n\
-                 USER REQUEST:\n\"{}\"\n\n\
-                 CURRENT PORTFOLIO:\n{}",
-                last_error, user_request, portfolio_snapshot
+                 {}",
+                last_error,
+                build_patch_generator_prompt(&user_request, &portfolio_snapshot, &current_date)
             )
         };
 
@@ -442,7 +1010,8 @@ pub async fn handle_patch_cmd(
             };
 
         // Critic: validate the patch against the portfolio
-        let critic_prompt = build_patch_critic_prompt(&user_request, &portfolio_snapshot, &draft);
+        let critic_prompt =
+            build_patch_critic_prompt(&user_request, &portfolio_snapshot, &draft, &current_date);
         let validated = match call_fallback_models(
             &client,
             &config,
@@ -478,8 +1047,15 @@ pub async fn handle_patch_cmd(
                 // that clearly implies changes. Treating that as final is why
                 // identical /patch calls sometimes reported "nothing to change"
                 // and sometimes worked. Retry instead of accepting emptiness.
-                let parsed: PortfolioPatch =
+                let mut parsed: PortfolioPatch =
                     serde_json::from_str(extract_json_object(&candidate)).unwrap_or_default();
+                let dropped = parsed.sanitize();
+                if dropped > 0 {
+                    tracing::info!(
+                        "patch attempt {}: dropped {dropped} degenerate record(s)",
+                        attempt
+                    );
+                }
                 if parsed.is_empty() {
                     last_error = "The patch you returned contains no changes. The request \
                         clearly implies adding or editing positions - return the actual \
@@ -488,7 +1064,23 @@ pub async fn handle_patch_cmd(
                     tracing::info!("Patch attempt {} approved but empty; retrying", attempt);
                     continue;
                 }
-                final_patch = candidate;
+                normalize_patch(&mut parsed, &portfolio_clone);
+                let warnings = patch_warnings(&parsed, &portfolio_clone);
+                if !warnings.is_empty() && attempt < 3 {
+                    last_error = format!(
+                        "Your previous patch has correctness problems:\n- {}\n\
+                         Regenerate a single corrected patch that follows the rules.",
+                        warnings.join("\n- ")
+                    );
+                    tracing::info!(
+                        "Patch attempt {} has {} warning(s); retrying: {:?}",
+                        attempt,
+                        warnings.len(),
+                        warnings
+                    );
+                    continue;
+                }
+                final_patch = serde_json::to_string(&parsed).unwrap_or(candidate);
                 approved = true;
                 break;
             } else {
@@ -547,6 +1139,8 @@ pub async fn handle_patch_cmd(
     if dropped > 0 {
         tracing::info!("patch: dropped {dropped} degenerate record(s)");
     }
+    normalize_patch(&mut patch, &portfolio_clone);
+    let warnings = patch_warnings(&patch, &portfolio_clone);
 
     if patch.is_empty() {
         let _ = bot.delete_message(msg.chat.id, loading.id).await;
@@ -568,14 +1162,18 @@ pub async fn handle_patch_cmd(
         return Ok(());
     }
 
-    let summary = format_patch_summary(&patch, &portfolio_clone);
+    let summary = format_patch_summary(&patch, &portfolio_clone, &warnings);
     let token = generate_token();
+    let fingerprint = portfolio_fingerprint(&portfolio_clone);
 
     // A newer preview supersedes any older one for this user: drop stale
     // entries so an obsolete "Apply" button can never be confirmed after
     // the portfolio has moved on.
     invalidate_pending_for_user(&patch_store, user_id);
-    patch_store.insert(token.clone(), PendingPatch::new(user_id, patch));
+    patch_store.insert(
+        token.clone(),
+        PendingPatch::new(user_id, patch, fingerprint),
+    );
 
     let _ = bot.delete_message(msg.chat.id, loading.id).await;
     bot.send_message(msg.chat.id, &summary)
@@ -619,7 +1217,24 @@ pub async fn handle_patch_confirm(
     }
 
     let count = pending.patch.change_count();
-    store.write(user_id, |p| apply_patch(p, &pending.patch));
+    let stale = store.write(user_id, |p| {
+        if portfolio_fingerprint(p) != pending.portfolio_fingerprint {
+            return true;
+        }
+        apply_patch(p, &pending.patch);
+        false
+    });
+    if stale {
+        tracing::warn!(
+            "Patch confirm rejected for user {user_id}: portfolio changed since preview"
+        );
+        bot.send_message(
+            chat_id,
+            "⚠️ Your portfolio changed after this preview was generated, so the patch was NOT applied.\nSend /patch again to build a fresh preview.",
+        )
+        .await?;
+        return Ok(());
+    }
 
     // Trigger backup
     crate::bot::handlers::portfolio::auto_backup_silent(&bot, &store, user_id).await;
@@ -671,7 +1286,7 @@ mod tests {
             description: "convert".into(),
             ..Default::default()
         };
-        let s = format_patch_summary(&patch, &Portfolio::default());
+        let s = format_patch_summary(&patch, &Portfolio::default(), &[]);
         assert!(!s.contains("@ $333.33"), "unit-price-looking output: {s}");
         assert!(s.contains("for $333.33"), "total must be explicit: {s}");
         assert!(s.contains("$70.50/unit"), "per-unit must be derived: {s}");
@@ -681,7 +1296,7 @@ mod tests {
     fn patch_summary_handles_zero_amount_without_dividing() {
         let mut patch = PortfolioPatch::default();
         patch.add_purchases.push(add("BTC", 0.0, 100.0));
-        let s = format_patch_summary(&patch, &Portfolio::default());
+        let s = format_patch_summary(&patch, &Portfolio::default(), &[]);
         assert!(s.contains("unit price n/a"), "must not divide by zero: {s}");
         assert!(!s.contains("inf"), "must not print inf: {s}");
     }
@@ -689,11 +1304,20 @@ mod tests {
     #[test]
     fn newer_preview_invalidates_older_pending_for_same_user() {
         let store = new_patch_store();
-        store.insert("old".into(), PendingPatch::new(7, patch_with_desc("old")));
-        store.insert("keep".into(), PendingPatch::new(9, patch_with_desc("other")));
+        store.insert(
+            "old".into(),
+            PendingPatch::new(7, patch_with_desc("old"), 0),
+        );
+        store.insert(
+            "keep".into(),
+            PendingPatch::new(9, patch_with_desc("other"), 0),
+        );
 
         invalidate_pending_for_user(&store, 7);
-        store.insert("new".into(), PendingPatch::new(7, patch_with_desc("new")));
+        store.insert(
+            "new".into(),
+            PendingPatch::new(7, patch_with_desc("new"), 0),
+        );
 
         assert!(store.get("old").is_none(), "stale patch must be dropped");
         assert!(store.get("new").is_some(), "fresh patch must be kept");
@@ -718,6 +1342,20 @@ mod tests {
             source: None,
             notes: None,
             date: None,
+        }
+    }
+
+    fn wallet(id: u64, name: &str, kind: crate::models::WalletKind) -> crate::models::Wallet {
+        crate::models::Wallet {
+            id,
+            name: name.into(),
+            kind,
+            address: None,
+            network: None,
+            exchange: None,
+            monitored: false,
+            last_balance: Default::default(),
+            last_checked: None,
         }
     }
 
@@ -783,6 +1421,227 @@ mod tests {
         assert_eq!(corrections, 0);
     }
 
+    #[test]
+    fn apply_patch_add_without_wallet_lands_in_adjust_wallet_no_double_count() {
+        // Real Dec-2026 regression: the model emitted "add 0.2019 ETH" (wallet:
+        // null) plus "set exchange ETH to 1.517227" (= old exchange + 0.2019).
+        // The add defaulted to the FIRST wallet (a cold wallet), while the
+        // adjust targeted exchange, so the purchase was counted twice and the
+        // total went 2.0288 → 2.4326 instead of 2.2307.
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        p.wallets
+            .push(wallet(2, "exchange", crate::models::WalletKind::Exchange));
+        p.holding_mut(1, "ETH").amount = 0.713473;
+        p.holding_mut(2, "ETH").amount = 1.315327;
+
+        let patch = PortfolioPatch {
+            add_purchases: vec![add("ETH", 0.2019, 281.24)],
+            adjust_holdings: vec![crate::models::HoldingAdjust {
+                symbol: "ETH".into(),
+                wallet_name: Some("exchange".into()),
+                new_amount: 1.517227,
+            }],
+            description: "buy + reconcile".into(),
+            ..Default::default()
+        };
+        apply_patch(&mut p, &patch);
+
+        let exchange = p
+            .holdings
+            .iter()
+            .find(|h| h.wallet_id == 2 && h.symbol == "ETH")
+            .map(|h| h.amount)
+            .unwrap();
+        let ledger = p
+            .holdings
+            .iter()
+            .find(|h| h.wallet_id == 1 && h.symbol == "ETH")
+            .map(|h| h.amount)
+            .unwrap();
+        assert!(
+            (ledger - 0.713473).abs() < 1e-9,
+            "cold wallet must not change: {ledger}"
+        );
+        assert!(
+            (exchange - 1.517227).abs() < 1e-9,
+            "buy must land on exchange: {exchange}"
+        );
+        assert!(
+            (holding_amount(&p, "ETH") - 2.2307).abs() < 1e-9,
+            "total must be old + 0.2019, not double: {}",
+            holding_amount(&p, "ETH")
+        );
+    }
+
+    #[test]
+    fn patch_summary_shows_resolved_wallet_instead_of_question_mark() {
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        p.wallets
+            .push(wallet(2, "exchange", crate::models::WalletKind::Exchange));
+
+        let patch = PortfolioPatch {
+            add_purchases: vec![add("ETH", 0.2019, 281.24)],
+            adjust_holdings: vec![crate::models::HoldingAdjust {
+                symbol: "ETH".into(),
+                wallet_name: Some("exchange".into()),
+                new_amount: 1.517227,
+            }],
+            description: "buy".into(),
+            ..Default::default()
+        };
+        let s = format_patch_summary(&patch, &p, &[]);
+        assert!(s.contains("wallet: exchange"), "must name the wallet: {s}");
+        assert!(
+            !s.contains("wallet: ?"),
+            "no silent fallback in preview: {s}"
+        );
+    }
+
+    #[test]
+    fn normalize_cleans_symbols_placeholders_and_duplicates() {
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        let mut patch = PortfolioPatch {
+            add_purchases: vec![
+                crate::models::NewPurchase {
+                    symbol: " eth ".into(),
+                    wallet_name: Some("unknown".into()),
+                    ..add("eth", 0.5, 100.0)
+                },
+                crate::models::NewPurchase {
+                    symbol: "ETH".into(),
+                    wallet_name: None,
+                    ..add("eth", 0.5, 100.0)
+                },
+            ],
+            adjust_holdings: vec![
+                crate::models::HoldingAdjust {
+                    symbol: "eth".into(),
+                    wallet_name: Some("?".into()),
+                    new_amount: 1.0,
+                },
+                crate::models::HoldingAdjust {
+                    symbol: "ETH".into(),
+                    wallet_name: None,
+                    new_amount: 2.0,
+                },
+            ],
+            remove_purchase_ids: vec![3, 3, 4],
+            ..Default::default()
+        };
+
+        let changed = normalize_patch(&mut patch, &p);
+        assert!(changed > 0);
+        assert_eq!(patch.add_purchases.len(), 1, "duplicate add collapsed");
+        assert_eq!(patch.add_purchases[0].symbol, "ETH");
+        assert_eq!(patch.add_purchases[0].wallet_name, None);
+        assert_eq!(patch.adjust_holdings.len(), 1, "duplicate adjust collapsed");
+        assert_eq!(patch.adjust_holdings[0].symbol, "ETH");
+        assert_eq!(patch.adjust_holdings[0].wallet_name, None);
+        assert_eq!(patch.adjust_holdings[0].new_amount, 2.0, "last adjust wins");
+        assert_eq!(patch.remove_purchase_ids, vec![3, 4]);
+    }
+
+    #[test]
+    fn resolve_add_uses_source_when_wallet_name_missing() {
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        p.wallets
+            .push(wallet(2, "exchange", crate::models::WalletKind::Exchange));
+        let mut new_p = add("ETH", 0.2, 300.0);
+        new_p.source = Some("Exchange".into());
+        assert_eq!(
+            resolve_add_wallet_id(&p, &PortfolioPatch::default(), &new_p),
+            2
+        );
+    }
+
+    #[test]
+    fn warnings_flag_add_and_adjust_targeting_different_wallets() {
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        p.wallets
+            .push(wallet(2, "exchange", crate::models::WalletKind::Exchange));
+        p.holding_mut(1, "ETH").amount = 1.315327;
+        let patch = PortfolioPatch {
+            add_purchases: vec![crate::models::NewPurchase {
+                wallet_name: Some("ledger".into()),
+                ..add("ETH", 0.2, 300.0)
+            }],
+            adjust_holdings: vec![crate::models::HoldingAdjust {
+                symbol: "ETH".into(),
+                wallet_name: Some("exchange".into()),
+                new_amount: 0.2,
+            }],
+            ..Default::default()
+        };
+        let warnings = patch_warnings(&patch, &p);
+        assert!(
+            warnings.iter().any(|w| w.contains("double-count")),
+            "expected cross-wallet warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn warnings_have_no_conflict_for_correct_same_wallet_add_and_adjust() {
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        p.wallets
+            .push(wallet(2, "exchange", crate::models::WalletKind::Exchange));
+        p.holding_mut(2, "ETH").amount = 1.315327;
+        let patch = PortfolioPatch {
+            add_purchases: vec![add("ETH", 0.2019, 281.24)],
+            adjust_holdings: vec![crate::models::HoldingAdjust {
+                symbol: "ETH".into(),
+                wallet_name: Some("exchange".into()),
+                new_amount: 1.517227,
+            }],
+            ..Default::default()
+        };
+        let warnings = patch_warnings(&patch, &p);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    }
+
+    #[test]
+    fn warnings_flag_unknown_explicit_wallet() {
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        let patch = PortfolioPatch {
+            add_purchases: vec![crate::models::NewPurchase {
+                wallet_name: Some("ghost".into()),
+                ..add("ETH", 0.2, 300.0)
+            }],
+            ..Default::default()
+        };
+        let warnings = patch_warnings(&patch, &p);
+        assert!(
+            warnings.iter().any(|w| w.contains("ghost")),
+            "expected unknown wallet warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_detects_mutations() {
+        let mut p = Portfolio::default();
+        p.wallets
+            .push(wallet(1, "ledger", crate::models::WalletKind::Cold));
+        p.holding_mut(1, "ETH").amount = 1.0;
+
+        let baseline = portfolio_fingerprint(&p);
+        assert_eq!(baseline, portfolio_fingerprint(&p));
+
+        p.holding_mut(1, "ETH").amount = 1.1;
+        assert_ne!(baseline, portfolio_fingerprint(&p));
+    }
 
     #[test]
     fn apply_patch_adjust_only_overwrites_holding() {

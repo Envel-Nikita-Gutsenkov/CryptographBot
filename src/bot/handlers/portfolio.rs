@@ -294,9 +294,8 @@ pub async fn handle_portfolio(
     }
 
     let user_id = msg.chat.id.0 as u64;
-    let symbols: Vec<String> = store.read(user_id, |p| {
-        p.holdings_by_symbol().into_keys().collect()
-    });
+    let symbols: Vec<String> =
+        store.read(user_id, |p| p.holdings_by_symbol().into_keys().collect());
 
     if symbols.is_empty() {
         bot.send_message(

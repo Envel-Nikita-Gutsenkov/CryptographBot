@@ -20,11 +20,13 @@ pub(crate) async fn reflect_and_refine(
     question: &str,
     detected: &std::collections::HashSet<String>,
     original_prompt: &str,
+    pool_original_prompt: &str,
     first_answer: &str,
     progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     local_only: bool,
     preferred_model: Option<&str>,
     sqlite: std::sync::Arc<crate::db::SqliteStore>,
+    use_priority: bool,
 ) -> Option<String> {
     let models = crate::crypto::ai::pools::get_available_models(Some("watcher"));
     let coins = if detected.is_empty() {
@@ -194,32 +196,30 @@ pub(crate) async fn reflect_and_refine(
         if local_block.trim().is_empty() {
             return None;
         }
-        let refine_prompt = format!(
-            "{}\n\n\
-             === REFINEMENT PASS (agentic self-review) ===\n\
-             A first draft answer was already produced, then a self-review found a gap and the \
-             assistant fetched LOCAL pre-digested data (chart indicators + news summary history). \
-             Improve the draft: add the missing concrete facts (price levels, trends, news \
-             timeline), keep the existing structure and tone. Output the final improved answer only.\n\n\
-             FIRST DRAFT ANSWER:\n\"{}\n\n\
-             LOCAL KNOWLEDGE (fetched after reflection):\n{}",
-            original_prompt, first_answer, local_block
-        );
-        return tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            crate::crypto::ai::pipeline::call_with_critic(
-                client,
-                gemini_key,
-                &refine_prompt,
-                preferred_model,
-                false, // is_json = false
-                true,  // append_footer = true
-                sqlite,
-            ),
+        let make_refine_prompt = |orig: &str| {
+            format!(
+                "{orig}\n\n\
+                 === REFINEMENT PASS (agentic self-review) ===\n\
+                 A first draft answer was already produced, then a self-review found a gap and the \
+                 assistant fetched LOCAL pre-digested data (chart indicators + news summary history). \
+                 Improve the draft: add the missing concrete facts (price levels, trends, news \
+                 timeline), keep the existing structure and tone. Output the final improved answer only.\n\n\
+                 FIRST DRAFT ANSWER:\n\"{first_answer}\"\n\n\
+                 LOCAL KNOWLEDGE (fetched after reflection):\n{local_block}"
+            )
+        };
+        let refine_prompt = make_refine_prompt(original_prompt);
+        let pool_refine_prompt = make_refine_prompt(pool_original_prompt);
+        return regenerate(
+            client,
+            gemini_key,
+            &refine_prompt,
+            &pool_refine_prompt,
+            preferred_model,
+            sqlite,
+            use_priority,
         )
-        .await
-        .ok()
-        .and_then(|r| r.ok());
+        .await;
     }
 
     let query = refine_query?;
@@ -249,27 +249,81 @@ pub(crate) async fn reflect_and_refine(
         return None;
     }
 
-    let refine_prompt = format!(
-        "{}\n\n\
-         === REFINEMENT PASS (agentic self-review) ===\n\
-         A first draft answer was already produced, then a self-review found a gap and new \
-         research was fetched. Improve the draft: correct anything the new research contradicts, \
-         add the missing concrete facts (prices, dates, events), keep the existing structure and \
-         tone. Output the final improved answer only.\n\n\
-         FIRST DRAFT ANSWER:\n\"{}\n\n\
-         ADDITIONAL RESEARCH (fetched after reflection):\n{}",
-        original_prompt, first_answer, digest
-    );
+    let make_refine_prompt = |orig: &str| {
+        format!(
+            "{orig}\n\n\
+             === REFINEMENT PASS (agentic self-review) ===\n\
+             A first draft answer was already produced, then a self-review found a gap and new \
+             research was fetched. Improve the draft: correct anything the new research contradicts, \
+             add the missing concrete facts (prices, dates, events), keep the existing structure and \
+             tone. Output the final improved answer only.\n\n\
+             FIRST DRAFT ANSWER:\n\"{first_answer}\"\n\n\
+             ADDITIONAL RESEARCH (fetched after reflection):\n{digest}"
+        )
+    };
+    let refine_prompt = make_refine_prompt(original_prompt);
+    let pool_refine_prompt = make_refine_prompt(pool_original_prompt);
 
+    regenerate(
+        client,
+        gemini_key,
+        &refine_prompt,
+        &pool_refine_prompt,
+        preferred_model,
+        sqlite,
+        use_priority,
+    )
+    .await
+}
+
+/// Regenerates the answer after reflection. When `use_priority` is set (manual
+/// `/ask`) Command Code DeepSeek Flash goes first; any failure or timeout falls
+/// back to the historical generator+critic pool.
+async fn regenerate(
+    client: &reqwest::Client,
+    gemini_key: &str,
+    refine_prompt: &str,
+    pool_refine_prompt: &str,
+    preferred_model: Option<&str>,
+    sqlite: std::sync::Arc<crate::db::SqliteStore>,
+    use_priority: bool,
+) -> Option<String> {
+    if use_priority && crate::crypto::ai::commandcode::is_configured() {
+        let cc = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            crate::crypto::ai::commandcode::complete(
+                crate::crypto::ai::commandcode::Purpose::Ask,
+                refine_prompt,
+                None,
+            ),
+        )
+        .await;
+        match cc {
+            Ok(Ok(comp)) if !comp.text.trim().is_empty() => {
+                return Some(format!(
+                    "{}\n\n_Gen: {} (CommandCode)_",
+                    comp.text.trim(),
+                    comp.model
+                ));
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "Reflect: CommandCode failed, using pool");
+            }
+            Err(_) => {
+                tracing::warn!("Reflect: CommandCode timed out, using pool");
+            }
+            _ => {}
+        }
+    }
     tokio::time::timeout(
         std::time::Duration::from_secs(120),
         crate::crypto::ai::pipeline::call_with_critic(
             client,
             gemini_key,
-            &refine_prompt,
+            pool_refine_prompt,
             preferred_model,
-            false, // is_json = false
-            true,  // append_footer = true
+            false,
+            true,
             sqlite,
         ),
     )

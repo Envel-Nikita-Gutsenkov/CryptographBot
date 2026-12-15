@@ -426,6 +426,9 @@ mod tests {
         assert!(!text.contains("<b>"));
         // MarkdownV2: literal parentheses in the range column must be escaped,
         // or Telegram rejects the whole message with "can't parse entities".
-        assert!(text.contains("\\("), "parens must be escaped for MarkdownV2");
+        assert!(
+            text.contains("\\("),
+            "parens must be escaped for MarkdownV2"
+        );
     }
 }

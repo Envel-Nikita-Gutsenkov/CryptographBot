@@ -669,6 +669,20 @@ impl SqliteStore {
                             "DELETE FROM monthly_usage WHERE month < strftime('%Y-%m', 'now', '-3 months')",
                             [],
                         );
+                        // Model telemetry and the discovered-model registry are
+                        // keyed by model id/day and would grow without bound as
+                        // the free catalogs churn. The stats UI reads at most a
+                        // 14-day window, so keep a half-year tail; registry rows
+                        // unseen for 60 days are dropped (discover re-adds them
+                        // if the provider brings a model back).
+                        let _ = conn.execute(
+                            "DELETE FROM model_stats WHERE date < date('now', '-180 days')",
+                            [],
+                        );
+                        let _ = conn.execute(
+                            "DELETE FROM model_registry WHERE last_seen < datetime('now', '-60 days')",
+                            [],
+                        );
 
                         // We do NOT run VACUUM here by default to avoid blocking the DB for too long
                         // and consuming extra I/O. SQLite will reuse the freed pages automatically.

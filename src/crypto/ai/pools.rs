@@ -512,6 +512,22 @@ pub(crate) fn interleave_by_provider(models: Vec<ModelConfig>) -> Vec<ModelConfi
     out
 }
 
+/// Whether the direct DeepSeek Platform API (`api.deepseek.com`) may be used.
+///
+/// Disabled by default: for us DeepSeek models are served **only** through
+/// Command Code. The provider implementation is kept intact; set
+/// `DEEPSEEK_PLATFORM_ENABLED=true` to re-enable it without touching code.
+pub(crate) fn deepseek_platform_enabled() -> bool {
+    deepseek_platform_flag(std::env::var("DEEPSEEK_PLATFORM_ENABLED").ok().as_deref())
+}
+
+fn deepseek_platform_flag(v: Option<&str>) -> bool {
+    matches!(
+        v.map(str::trim).map(str::to_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
 /// Whether the env carries a key for this provider (lower-case provider name).
 /// A missing key is the most common reason a whole provider silently drops out
 /// of the pool, so both selection and diagnostics use this single definition.
@@ -540,9 +556,15 @@ pub(crate) fn key_available(provider_lower: &str) -> bool {
         "cloudflare" | "cf" => !std::env::var("CLOUDFLARE_API_TOKEN")
             .unwrap_or_default()
             .is_empty(),
-        "deepseek" | "ds" => !std::env::var("DEEPSEEK_API_KEY")
-            .unwrap_or_default()
-            .is_empty(),
+        // Direct DeepSeek Platform API is disabled by default; DeepSeek models
+        // are served exclusively via Command Code now.
+        "deepseek" | "ds" => {
+            deepseek_platform_enabled()
+                && !std::env::var("DEEPSEEK_API_KEY")
+                    .unwrap_or_default()
+                    .is_empty()
+        }
+        "commandcode" | "cc" => super::commandcode::is_configured(),
         _ => false,
     }
 }
@@ -852,6 +874,15 @@ mod tests {
     #[test]
     fn providers_for_unknown_alias_empty() {
         assert!(providers_for_alias("no-such-model").is_empty());
+    }
+
+    #[test]
+    fn deepseek_platform_is_disabled_by_default() {
+        assert!(!deepseek_platform_flag(None));
+        assert!(!deepseek_platform_flag(Some("0")));
+        assert!(!deepseek_platform_flag(Some("false")));
+        assert!(deepseek_platform_flag(Some("true")));
+        assert!(deepseek_platform_flag(Some("1")));
     }
 
     #[test]

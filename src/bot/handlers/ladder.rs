@@ -25,7 +25,9 @@ use std::time::Duration;
 
 use teloxide::{
     prelude::*,
-    types::{CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode},
+    types::{
+        CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode,
+    },
 };
 use tracing::warn;
 
@@ -159,10 +161,10 @@ struct GoalHint {
 /// Coins we recognise in free-text goals. Kept broad on purpose: a goal like
 /// "докупить ETH и SOL" should pre-select those rows without the user retyping.
 const TRACKED_SYMBOLS: &[&str] = &[
-    "BTC", "ETH", "SOL", "LINK", "BNB", "XRP", "ADA", "DOGE", "AVAX", "DOT", "MATIC",
-    "POL", "TON", "TRX", "LTC", "ATOM", "NEAR", "ARB", "OP", "SUI", "APT", "INJ", "TIA",
-    "SEI", "PEPE", "SHIB", "UNI", "AAVE", "MKR", "CRV", "FIL", "ICP", "ETC", "XLM", "ALGO",
-    "VET", "HBAR", "RNDR", "FET", "TAO", "WIF", "BONK", "JUP", "PYTH", "STX", "GRT", "LDO",
+    "BTC", "ETH", "SOL", "LINK", "BNB", "XRP", "ADA", "DOGE", "AVAX", "DOT", "MATIC", "POL", "TON",
+    "TRX", "LTC", "ATOM", "NEAR", "ARB", "OP", "SUI", "APT", "INJ", "TIA", "SEI", "PEPE", "SHIB",
+    "UNI", "AAVE", "MKR", "CRV", "FIL", "ICP", "ETC", "XLM", "ALGO", "VET", "HBAR", "RNDR", "FET",
+    "TAO", "WIF", "BONK", "JUP", "PYTH", "STX", "GRT", "LDO",
 ];
 
 /// Symbols named in a goal's free-text, in the order [`TRACKED_SYMBOLS`] lists
@@ -230,7 +232,10 @@ fn first_budget(text: &str) -> Option<f64> {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b',') {
                 i += 1;
             }
-            let raw: String = text[start..i].chars().filter(|c| c.is_ascii_digit()).collect();
+            let raw: String = text[start..i]
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
             if let Ok(v) = raw.parse::<f64>() {
                 if (50.0..=100_000.0).contains(&v) {
                     return Some(v);
@@ -257,7 +262,14 @@ fn goal_hint(store: &Store, user_id: u64) -> Option<GoalHint> {
             .collect::<Vec<_>>()
     });
     const KEYS: [&str; 8] = [
-        "докуп", "потрат", "купить", "бюджет", "buy", "spend", "budget", "invest",
+        "докуп",
+        "потрат",
+        "купить",
+        "бюджет",
+        "buy",
+        "spend",
+        "budget",
+        "invest",
     ];
     let mut fallback: Option<GoalHint> = None;
     for (id, text) in goals {
@@ -267,12 +279,26 @@ fn goal_hint(store: &Store, user_id: u64) -> Option<GoalHint> {
         if !has_buy_word && assets.is_empty() {
             continue;
         }
-        let budget = if has_buy_word { first_budget(&text) } else { None };
+        let budget = if has_buy_word {
+            first_budget(&text)
+        } else {
+            None
+        };
         if budget.is_some() && !assets.is_empty() {
-            return Some(GoalHint { budget, id, text, assets });
+            return Some(GoalHint {
+                budget,
+                id,
+                text,
+                assets,
+            });
         }
         if fallback.is_none() {
-            fallback = Some(GoalHint { budget, id, text, assets });
+            fallback = Some(GoalHint {
+                budget,
+                id,
+                text,
+                assets,
+            });
         }
     }
     fallback
@@ -513,7 +539,11 @@ fn render_menu(
         };
         text.push_str(&format!(
             "💡 {} #{}: <i>{}</i>{}\n",
-            if russian { "из цели" } else { "from goal" },
+            if russian {
+                "из цели"
+            } else {
+                "from goal"
+            },
             id,
             html_escape::encode_text(&snippet),
             asset_note
@@ -563,11 +593,19 @@ fn render_menu(
     // Quick selection rows.
     rows.push(vec![
         InlineKeyboardButton::callback(
-            if russian { "📊 Все мои" } else { "📊 All holdings" },
+            if russian {
+                "📊 Все мои"
+            } else {
+                "📊 All holdings"
+            },
             cb_key("all", eff_budget, &sel, ""),
         ),
         InlineKeyboardButton::callback(
-            if russian { "⭐ Watchlist" } else { "⭐ Watchlist" },
+            if russian {
+                "⭐ Watchlist"
+            } else {
+                "⭐ Watchlist"
+            },
             cb_key("wl", eff_budget, &sel, ""),
         ),
     ]);
@@ -814,16 +852,18 @@ async fn build_ladder_text(
         // rather than guesswork.
         let (action, reason, ctx) = match &report {
             Some(r) => {
-                let levels: Vec<f64> = r
-                    .buckets
-                    .iter()
-                    .map(|b| b.limit_price)
-                    .collect();
+                let levels: Vec<f64> = r.buckets.iter().map(|b| b.limit_price).collect();
                 let action = if levels.is_empty() { "wait" } else { "ladder" };
                 let reason = format!(
                     "{} | RSI {} | regime {} | σ {:.1}%/d",
-                    if levels.is_empty() { "no levels" } else { "levels solved" },
-                    r.rsi14.map(|v| format!("{v:.0}")).unwrap_or_else(|| "n/a".into()),
+                    if levels.is_empty() {
+                        "no levels"
+                    } else {
+                        "levels solved"
+                    },
+                    r.rsi14
+                        .map(|v| format!("{v:.0}"))
+                        .unwrap_or_else(|| "n/a".into()),
                     r.regime,
                     r.vol_daily_pct
                 );
@@ -1051,7 +1091,11 @@ fn render_ladder(
         "{} <b>${}</b> · {} <b>${}</b>\n",
         if russian { "Бюджет:" } else { "Budget:" },
         format_thousands(budget, 0),
-        if russian { "на монету:" } else { "per coin:" },
+        if russian {
+            "на монету:"
+        } else {
+            "per coin:"
+        },
         format_thousands(per_coin, 0)
     ));
 
@@ -1151,7 +1195,11 @@ fn render_ladder(
             };
             run_pos += qty;
             run_cost += spend;
-            let new_avg = if run_pos > 0.0 { run_cost / run_pos } else { 0.0 };
+            let new_avg = if run_pos > 0.0 {
+                run_cost / run_pos
+            } else {
+                0.0
+            };
             total_planned += spend;
             traps += 1;
 
@@ -1178,7 +1226,13 @@ fn render_ladder(
         let total_qty: f64 = buckets
             .iter()
             .zip(spends.iter())
-            .map(|(b, &s)| if b.limit_price > 0.0 { s / b.limit_price } else { 0.0 })
+            .map(|(b, &s)| {
+                if b.limit_price > 0.0 {
+                    s / b.limit_price
+                } else {
+                    0.0
+                }
+            })
             .sum();
         let blended = if (position + total_qty) > 0.0 {
             (position * avg.unwrap_or(spot) + total_spend) / (position + total_qty)
@@ -1190,10 +1244,18 @@ fn render_ladder(
             if russian { "Σ" } else { "Σ" },
             format_thousands(total_spend, 0),
             qty_str(total_qty),
-            if russian { "средняя →" } else { "blended avg" },
+            if russian {
+                "средняя →"
+            } else {
+                "blended avg"
+            },
             fmt_price(blended),
             if let Some(a) = avg {
-                format!("({:+.1}% {})", (blended / a - 1.0) * 100.0, if russian { "к твоей" } else { "vs yours" })
+                format!(
+                    "({:+.1}% {})",
+                    (blended / a - 1.0) * 100.0,
+                    if russian { "к твоей" } else { "vs yours" }
+                )
             } else {
                 String::new()
             }
@@ -1237,7 +1299,11 @@ fn render_ladder(
     // Footer: totals + the best coin to catch right now.
     out.push_str(&format!(
         "\n━━━━━━━━━━\n{} ${} · {} {}\n",
-        if russian { "Запланировано:" } else { "Total planned:" },
+        if russian {
+            "Запланировано:"
+        } else {
+            "Total planned:"
+        },
         format_thousands(total_planned, 0),
         traps,
         if russian {
@@ -1256,7 +1322,11 @@ fn render_ladder(
         let rsi_n = rsi.map(|r| format!("{r:.0}")).unwrap_or_else(|| "—".into());
         let is_dip = pct < -1.0 || rsi.is_some_and(|r| r < 35.0);
         let lead = if is_dip {
-            if russian { "🎯 Лучше ловить сейчас:" } else { "🎯 Best to catch now:" }
+            if russian {
+                "🎯 Лучше ловить сейчас:"
+            } else {
+                "🎯 Best to catch now:"
+            }
         } else if russian {
             "💤 Ловить пока нечего, ближе всех:"
         } else {
@@ -1268,7 +1338,11 @@ fn render_ladder(
                 " ({} {:+.1}% {}, RSI {rsi_n})",
                 if russian { "спот" } else { "spot" },
                 pct,
-                if russian { "к средней" } else { "vs avg" },
+                if russian {
+                    "к средней"
+                } else {
+                    "vs avg"
+                },
             ));
         }
         out.push('\n');
@@ -1309,7 +1383,7 @@ fn render_ladder(
 fn best_pick(picks: &[(String, f64, Option<f64>)]) -> Option<(String, f64, Option<f64>)> {
     let score = |r: &(String, f64, Option<f64>)| -> f64 {
         let rsi_adj = match r.2 {
-            Some(rsi) if rsi > 60.0 => (rsi - 60.0) * 0.1,  // overbought → worse entry
+            Some(rsi) if rsi > 60.0 => (rsi - 60.0) * 0.1, // overbought → worse entry
             Some(rsi) if rsi < 35.0 => -(35.0 - rsi) * 0.1, // oversold → better entry
             _ => 0.0,
         };
@@ -1424,12 +1498,18 @@ mod tests {
         let spends = [10.0, 20.0, 30.0];
         let sc = ladder_scenarios(100.0, 0.0, 0.03, &levels, &spends, None, 0.0);
 
-        let d10 = sc.iter().find(|s| (s.drop_pct - 10.0).abs() < 1e-9).unwrap();
+        let d10 = sc
+            .iter()
+            .find(|s| (s.drop_pct - 10.0).abs() < 1e-9)
+            .unwrap();
         // −10% (level 90) reaches the first two tranches (95, 90).
         assert!((d10.deployed - 30.0).abs() < 1e-6, "got {}", d10.deployed);
         assert!(d10.blended.unwrap() < 100.0);
 
-        let d30 = sc.iter().find(|s| (s.drop_pct - 30.0).abs() < 1e-9).unwrap();
+        let d30 = sc
+            .iter()
+            .find(|s| (s.drop_pct - 30.0).abs() < 1e-9)
+            .unwrap();
         // −30% (level 70) reaches all three planned tranches.
         assert!((d30.deployed - 60.0).abs() < 1e-6, "got {}", d30.deployed);
         // A deeper drop is never more likely than a shallower one.
@@ -1480,8 +1560,8 @@ mod tests {
     /// A representative report so the full table (header + Σ + scenario band)
     /// can be rendered and inspected in both languages without any network.
     fn sample_report() -> DipSniperReport {
-        use crate::trading::sniper::{CapBand, Capitulation};
         use crate::trading::sniper::SniperBucket;
+        use crate::trading::sniper::{CapBand, Capitulation};
         let bucket = |index, limit_price: f64, discount_pct: f64, prob_touch: f64| SniperBucket {
             index,
             label: "bucket",
@@ -1545,7 +1625,10 @@ mod tests {
         assert!(en.contains("Buy Ladder"), "{en}");
         assert!(en.contains("odds"), "{en}");
         assert!(en.contains("deploy") || en.contains("no fill"), "{en}");
-        assert!(en.contains("P14") && en.contains("limit") && en.contains("disc"), "{en}");
+        assert!(
+            en.contains("P14") && en.contains("limit") && en.contains("disc"),
+            "{en}"
+        );
 
         let ru = render_ladder(&reports, 300.0, 300.0, true);
         println!("\n===== RUSSIAN =====\n{ru}\n");

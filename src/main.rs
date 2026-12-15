@@ -1230,6 +1230,8 @@ async fn main_inner() -> anyhow::Result<()> {
         db::SqliteStore::initialize_schema(&config.sqlite_db)?;
         let sqlite = Arc::new(db::SqliteStore::new(&config.sqlite_db)?);
         crate::crypto::ai::deepseek_budget::DeepSeekBudget::instance().init(Some(sqlite.clone()));
+        crate::crypto::ai::commandcode_budget::CommandCodeBudget::instance()
+            .init(Some(sqlite.clone()));
 
         // Optional reply context for verifying the Telegram reply-to flow from
         // the box: `ask <user> "what about this?" reply="[assistant (bot)]: …"`
@@ -1402,8 +1404,7 @@ async fn main_inner() -> anyhow::Result<()> {
     // Wire the CommandCode monthly budget (request + token caps). Inert until a
     // `commandcode` model is added to models.json; kept here so an operator only
     // needs to add the model + COMMANDCODE_API_KEY to switch it on.
-    crate::crypto::ai::commandcode_budget::CommandCodeBudget::instance()
-        .init(Some(sqlite.clone()));
+    crate::crypto::ai::commandcode_budget::CommandCodeBudget::instance().init(Some(sqlite.clone()));
 
     let acl = Arc::new(access::AccessControl::new(config.allowed_admin_ids.clone()));
 

@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Hard monthly budget for the CommandCode provider.
 ///
-/// CommandCode is wired up here as a first-class provider but is **not yet
-/// active**: no model entry in `models.json` points at it, so nothing calls it
-/// until the operator adds one (and sets `COMMANDCODE_API_KEY`). The budget
-/// exists now so that, the moment it is switched on, it can never run away with
-/// money: both the request count **and** the token count are capped per
-/// calendar month, exactly like [`super::deepseek_budget::DeepSeekBudget`].
+/// CommandCode serves the high-priority DeepSeek V4.1 Flash model used for
+/// `/ask` and `/patch` (see [`super::commandcode`]). The budget caps both the
+/// request count **and** the token count per calendar month, exactly like
+/// [`super::deepseek_budget::DeepSeekBudget`]. The public Go subscription allows
+/// 10M tokens/month (input + output + reasoning + cached), so that is the
+/// default; `COMMANDCODE_MONTHLY_TOKEN_BUDGET` overrides it.
 ///
 /// Guarantees:
 /// - **Never exceeds the caps**: a request slot and a conservative token
@@ -107,7 +107,7 @@ impl CommandCodeBudget {
         std::env::var("COMMANDCODE_MONTHLY_TOKEN_BUDGET")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3_000_000)
+            .unwrap_or(10_000_000)
     }
 
     fn req_budget() -> i64 {
@@ -173,6 +173,14 @@ impl CommandCodeBudget {
         }
     }
 
+    /// Release a reservation for a request that never produced tokens (network
+    /// error, unsupported endpoint, budget rejection downstream). The request
+    /// slot is kept: a call was still attempted.
+    pub fn cancel(&self, reserved: i64) {
+        self.tokens_used
+            .fetch_sub(reserved.max(0), Ordering::SeqCst);
+    }
+
     /// Record per-model daily usage for the /stats report (best-effort, non-critical).
     pub fn record_daily(&self, model: &str, tokens: i64) {
         if self.db_failed.load(Ordering::SeqCst) {
@@ -199,6 +207,13 @@ mod tests {
         b.tokens_used.store(0, Ordering::SeqCst);
         b.requests_used.store(0, Ordering::SeqCst);
         b.db_failed.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn default_token_budget_is_ten_million() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("COMMANDCODE_MONTHLY_TOKEN_BUDGET");
+        assert_eq!(CommandCodeBudget::token_budget(), 10_000_000);
     }
 
     #[test]
@@ -229,5 +244,39 @@ mod tests {
         assert!(err.contains("token budget"), "err = {err}");
         std::env::remove_var("COMMANDCODE_MONTHLY_REQ_BUDGET");
         std::env::remove_var("COMMANDCODE_MONTHLY_TOKEN_BUDGET");
+    }
+
+    #[test]
+    fn settle_persists_monthly_usage_to_sqlite() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "cryptograph_commandcode_budget_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        crate::db::sqlite::SqliteStore::initialize_schema(&path.to_string_lossy()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = Arc::new(
+            rt.block_on(async {
+                crate::db::sqlite::SqliteStore::new(&path.to_string_lossy()).unwrap()
+            }),
+        );
+        std::mem::forget(rt); // keep the store worker's runtime alive
+
+        let b = CommandCodeBudget::instance();
+        reset(b);
+        b.init(Some(store.clone()));
+        let reserved = b.reserve("hello").unwrap();
+        b.settle(reserved, 12345);
+
+        let (tokens, requests) = store.get_monthly_usage("commandcode").unwrap();
+        assert_eq!(tokens, 12345);
+        assert_eq!(requests, 1);
+
+        b.init(None);
+        let _ = std::fs::remove_file(&path);
     }
 }

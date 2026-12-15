@@ -415,7 +415,13 @@ impl CryptoClient {
     }
 
     pub async fn get_top(&self, limit: u32) -> Result<Vec<CmcQuote>> {
-        if let Some(c) = self.inner.cache_top.get(&limit).await.filter(|c| !c.is_empty()) {
+        if let Some(c) = self
+            .inner
+            .cache_top
+            .get(&limit)
+            .await
+            .filter(|c| !c.is_empty())
+        {
             // Serve from cache; the scheduled price-prefetch worker refreshes
             // this on its own cadence, so no background spawn-on-hit is needed.
             return Ok(c);
@@ -1904,9 +1910,9 @@ mod debug_tests {
     #[test]
     fn symbol_not_found_is_not_a_provider_outage() {
         use crate::error::BotError;
-        assert!(CryptoClientInner::is_symbol_not_found(&BotError::SymbolNotFound(
-            "NOPE".into()
-        )));
+        assert!(CryptoClientInner::is_symbol_not_found(
+            &BotError::SymbolNotFound("NOPE".into())
+        ));
         assert!(CryptoClientInner::is_symbol_not_found(&BotError::CmcApi(
             "Binance API error: {\"code\":-1121,\"msg\":\"Invalid symbol.\"}".into()
         )));

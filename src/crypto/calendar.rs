@@ -82,7 +82,9 @@ fn http_client() -> reqwest::Client {
 
 async fn fetch_feed(client: &reqwest::Client, url: &str) -> Vec<FeedEvent> {
     match client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => resp.json::<Vec<FeedEvent>>().await.unwrap_or_default(),
+        Ok(resp) if resp.status().is_success() => {
+            resp.json::<Vec<FeedEvent>>().await.unwrap_or_default()
+        }
         Ok(resp) => {
             tracing::warn!("calendar: {url} returned HTTP {}", resp.status());
             Vec::new()

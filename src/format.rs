@@ -470,7 +470,11 @@ fn inline_markdown_to_html(line: &str) -> String {
                         run_end += 1;
                     }
                     let run = run_end - j;
-                    let next = if run_end < n { Some(chars[run_end]) } else { None };
+                    let next = if run_end < n {
+                        Some(chars[run_end])
+                    } else {
+                        None
+                    };
                     let closes = c == '*' || !is_word_char(next);
                     // A lone `*` must close on another lone `*`; the first `*`
                     // of a `**` run belongs to bold.
@@ -627,8 +631,20 @@ pub fn markdown_to_html(md: &str) -> String {
 /// are no tags we convert the whole string with [`markdown_to_html`].
 pub fn model_output_to_html(s: &str) -> String {
     const HTML_TAGS: [&str; 14] = [
-        "<b>", "<i>", "<u>", "<s>", "<code>", "<pre>", "<a ", "<br", "<strong>", "<em>",
-        "<del>", "<blockquote>", "<span ", "<tg-spoiler>",
+        "<b>",
+        "<i>",
+        "<u>",
+        "<s>",
+        "<code>",
+        "<pre>",
+        "<a ",
+        "<br",
+        "<strong>",
+        "<em>",
+        "<del>",
+        "<blockquote>",
+        "<span ",
+        "<tg-spoiler>",
     ];
     if HTML_TAGS.iter().any(|t| s.contains(t)) {
         guard_slash_units(&mix_markdown_with_tags(s))
@@ -643,10 +659,33 @@ fn match_html_tag(chars: &[char], i: usize) -> Option<usize> {
     let rest: String = chars[i..].iter().take(256).collect();
     let lower = rest.to_ascii_lowercase();
     const SIMPLE: [&str; 27] = [
-        "</b>", "<b>", "</i>", "<i>", "</code>", "<code>", "</pre>", "<pre>", "</u>", "<u>",
-        "</a>", "</s>", "<s>", "</strong>", "<strong>", "</em>", "<em>", "</del>", "<del>",
-        "</ins>", "<ins>", "</blockquote>", "<blockquote>", "</tg-spoiler>", "<tg-spoiler>",
-        "<br>", "</span>",
+        "</b>",
+        "<b>",
+        "</i>",
+        "<i>",
+        "</code>",
+        "<code>",
+        "</pre>",
+        "<pre>",
+        "</u>",
+        "<u>",
+        "</a>",
+        "</s>",
+        "<s>",
+        "</strong>",
+        "<strong>",
+        "</em>",
+        "<em>",
+        "</del>",
+        "<del>",
+        "</ins>",
+        "<ins>",
+        "</blockquote>",
+        "<blockquote>",
+        "</tg-spoiler>",
+        "<tg-spoiler>",
+        "<br>",
+        "</span>",
     ];
     for t in SIMPLE {
         if lower.starts_with(t) {
@@ -912,9 +951,15 @@ mod tests {
         // A PEPE-like price must never collapse to `$0.00000`.
         let pepe = 0.0000042_f64;
         let rendered = format!("${}", format_thousands(pepe, price_decimals(pepe)));
-        assert!(rendered != "$0.00000", "sub-cent price rendered as {rendered}");
         assert!(
-            rendered.trim_start_matches('$').trim_matches('0').contains('4'),
+            rendered != "$0.00000",
+            "sub-cent price rendered as {rendered}"
+        );
+        assert!(
+            rendered
+                .trim_start_matches('$')
+                .trim_matches('0')
+                .contains('4'),
             "significant digit lost: {rendered}"
         );
         // Degenerate inputs must not panic.
@@ -1143,7 +1188,10 @@ mod tests {
         let html = markdown_to_html("price_7d_ago and change_24h");
         assert!(html.contains("price_7d_ago"), "html = {html}");
         assert!(html.contains("change_24h"), "html = {html}");
-        assert!(!html.contains("<i>"), "identifiers must not become italic: {html}");
+        assert!(
+            !html.contains("<i>"),
+            "identifiers must not become italic: {html}"
+        );
     }
 
     #[test]
@@ -1164,7 +1212,10 @@ mod tests {
     #[test]
     fn emphasis_can_span_html_tag_boundary() {
         let html = model_output_to_html("**before <i>mid</i> after**");
-        assert!(html.contains("<b>before <i>mid</i> after</b>"), "html = {html}");
+        assert!(
+            html.contains("<b>before <i>mid</i> after</b>"),
+            "html = {html}"
+        );
         assert!(!html.contains("**"), "no raw asterisks: {html}");
     }
 

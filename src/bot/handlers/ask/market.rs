@@ -66,7 +66,9 @@ pub(crate) async fn build_market_data(
                 match tokio::time::timeout(timeout, cmc.get_global_metrics()).await {
                     Ok(v) => v,
                     Err(_) => {
-                        tracing::warn!("global metrics fetch timed out after 20s — using empty data");
+                        tracing::warn!(
+                            "global metrics fetch timed out after 20s — using empty data"
+                        );
                         Err(crate::error::BotError::CmcApi("timeout".into()))
                     }
                 }
@@ -200,10 +202,8 @@ pub(crate) async fn build_market_data(
                     // coin had no price (and complain about it); an explicit
                     // "unavailable" marker keeps the data honest and, together
                     // with the PRICE QUOTING RULE, stops it inventing a number.
-                    let present: std::collections::HashSet<String> = quotes
-                        .iter()
-                        .map(|q| q.symbol.to_uppercase())
-                        .collect();
+                    let present: std::collections::HashSet<String> =
+                        quotes.iter().map(|q| q.symbol.to_uppercase()).collect();
                     for s in &syms_ref {
                         let up = s.to_uppercase();
                         if !present.contains(&up) {

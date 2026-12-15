@@ -1284,8 +1284,16 @@ mod tests {
     #[test]
     fn signed_helpers_never_render_negative_zero() {
         for v in [-0.004, -0.0, 0.0, 0.004] {
-            assert!(!signed_money(v).contains("-$"), "money neg-zero: {}", signed_money(v));
-            assert!(!signed_pct(v).contains("-0.00"), "pct neg-zero: {}", signed_pct(v));
+            assert!(
+                !signed_money(v).contains("-$"),
+                "money neg-zero: {}",
+                signed_money(v)
+            );
+            assert!(
+                !signed_pct(v).contains("-0.00"),
+                "pct neg-zero: {}",
+                signed_pct(v)
+            );
         }
         assert_eq!(signed_money(-42.3), "-$42.30");
         assert_eq!(signed_money(42.3), "+$42.30");

@@ -17,9 +17,7 @@ use crate::{
     config::Config,
     crypto::CryptoClient,
     db::{SqliteStore, Store},
-    trading::{
-        decision::{entry_policy, rank, render_html, Decision},
-    },
+    trading::decision::{entry_policy, rank, render_html, Decision},
 };
 
 fn is_russian(store: &Store, user_id: u64) -> bool {
@@ -119,7 +117,14 @@ pub async fn handle_decide_cmd(
                 // never disagrees with it. The score is shown as a current
                 // state gauge, not a price target.
                 if let Ok(b) = build_bottom_signal(
-                    sym, &cmc, &sqlite, price_for(sym), avg, position, cash, protect,
+                    sym,
+                    &cmc,
+                    &sqlite,
+                    price_for(sym),
+                    avg,
+                    position,
+                    cash,
+                    protect,
                 )
                 .await
                 {
@@ -160,7 +165,11 @@ pub async fn handle_decide_cmd(
             "bottom_score": d.bottom.as_ref().map(|b| b.score),
         })
         .to_string();
-        let reason = d.level.as_ref().map(|l| l.label.clone()).unwrap_or_default();
+        let reason = d
+            .level
+            .as_ref()
+            .map(|l| l.label.clone())
+            .unwrap_or_default();
         sqlite.record_journal(
             user_id,
             "decision",
@@ -180,9 +189,31 @@ pub async fn handle_decide_cmd(
             .map(|(s, e)| format!("{s}: {e}"))
             .collect::<Vec<_>>()
             .join("; ");
-        sqlite.record_journal(user_id, "decision", "/decide", &arg_symbols, "", "skip", None, &reason, "{}", "");
+        sqlite.record_journal(
+            user_id,
+            "decision",
+            "/decide",
+            &arg_symbols,
+            "",
+            "skip",
+            None,
+            &reason,
+            "{}",
+            "",
+        );
     }
-    sqlite.record_journal(user_id, "answer", "/decide", &arg_symbols, "", "", None, "", "{}", &text);
+    sqlite.record_journal(
+        user_id,
+        "answer",
+        "/decide",
+        &arg_symbols,
+        "",
+        "",
+        None,
+        "",
+        "{}",
+        &text,
+    );
 
     let _ = bot
         .send_message(msg.chat.id, text)

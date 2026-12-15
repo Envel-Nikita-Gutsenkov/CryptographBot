@@ -3,11 +3,11 @@ pub mod ai;
 pub mod ai_patch;
 pub mod alert;
 pub mod analyze;
-pub mod decide;
 pub mod ask;
 pub mod backup;
 pub mod bottom;
 pub mod calendar;
+pub mod decide;
 pub mod dip;
 pub mod fng;
 pub mod forecast;
@@ -37,12 +37,15 @@ pub use alert::{
     handle_alert_toggle,
 };
 pub use analyze::{handle_analyze_callback, handle_analyze_cmd};
-pub use decide::handle_decide_cmd;
 pub use ask::handle_ask_cmd;
 pub use backup::{handle_backup, handle_restore_document};
 pub use bottom::{build_bottom_signal, handle_bottom_callback, handle_bottom_cmd};
 pub use calendar::handle_calendar_cmd;
-pub use dip::{build_dip_report, build_dip_report_and_closes, build_dip_report_closes_forecast, handle_dip_callback, handle_dip_cmd};
+pub use decide::handle_decide_cmd;
+pub use dip::{
+    build_dip_report, build_dip_report_and_closes, build_dip_report_closes_forecast,
+    handle_dip_callback, handle_dip_cmd,
+};
 pub use fng::handle_fng_cmd;
 pub use forecast::{build_forecast, handle_forecast_callback, handle_forecast_cmd};
 pub use journal::handle_journal_cmd;

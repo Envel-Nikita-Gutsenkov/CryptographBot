@@ -139,7 +139,9 @@ pub async fn handle_bottom_cmd(
             "cash": cash,
         })
         .to_string();
-        sqlite.record_journal(user_id, "answer", "/bottom", sym, sym, "bottom", None, "", &ctx, &text);
+        sqlite.record_journal(
+            user_id, "answer", "/bottom", sym, sym, "bottom", None, "", &ctx, &text,
+        );
         let sent = bot
             .send_message(ChatId(msg.chat.id.0), &text)
             .parse_mode(ParseMode::Html)

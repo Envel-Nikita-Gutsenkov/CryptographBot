@@ -11,18 +11,24 @@ use std::sync::Arc;
 
 use crate::{
     config::Config,
-    crypto::{ai::prompts::build_ask_prompt, CryptoClient},
+    crypto::{
+        ai::prompts::{
+            build_ask_prompt, build_ask_prompt_with_budget, ASK_CC_PROMPT_CHAR_BUDGET,
+            ASK_POOL_PROMPT_CHAR_BUDGET,
+        },
+        CryptoClient,
+    },
     db::Store,
 };
 
 use super::{
-    format_thread_context,
+    format_thread_context, format_thread_context_with_limit, THREAD_MSG_CHARS_CC,
     market::build_market_data,
     news::build_news_context,
     reflect::{needs_reflection, reflect_and_refine},
     search::{
         fallback_search_queries, fetch_and_summarize, is_echo_query, is_local_only_question,
-        is_low_value_query, plan_web_search,
+        is_low_value_query, plan_web_search, PlanDecision,
     },
 };
 
@@ -52,6 +58,11 @@ const ASK_MIN_REFLECT_SECS: u64 = 20;
 /// Upper bound on the optional reflection pass. It always uses the *smaller*
 /// of this and the budget actually remaining at that moment.
 const ASK_REFLECT_CAP_SECS: u64 = 60;
+
+/// Cap for the high-priority CommandCode attempt inside the first-call budget.
+/// It leaves enough of `ASK_FIRST_CALL_SECS` for the historical pool to answer
+/// if the paid path fails.
+const ASK_CC_FIRST_SECS: u64 = 60;
 
 /// Slice of a budget: never more than what is left, never more than `cap_secs`.
 fn budget_slice(remaining: std::time::Duration, cap_secs: u64) -> std::time::Duration {
@@ -177,9 +188,7 @@ pub async fn execute_ask_pipeline(
         for (sym, amt) in &holdings_by_sym {
             let avg = p
                 .avg_buy_price(sym)
-                .map(|a| {
-                    format!("avg buy: ${}", crate::format::format_thousands(a, 2))
-                })
+                .map(|a| format!("avg buy: ${}", crate::format::format_thousands(a, 2)))
                 .unwrap_or_default();
             lines.push(format!("• {sym}: {amt:.6} ({avg})"));
         }
@@ -324,29 +333,34 @@ pub async fn execute_ask_pipeline(
         // Portfolio/decision questions are answered from local data; a web
         // search would return SEO noise and burn a planner call.
         let local_only_question = is_local_only_question(&question_lower);
-        let planned = if local_only_question {
-            Vec::new()
-        } else {
-            plan_web_search(&client, &config.gemini_api_key, question, &detected).await
-        };
-        // Sanity-filter planner output: weak planner models sometimes echo the
-        // user's question verbatim instead of composing an English query, or
-        // emit useless generic searches ("why did BTC fall", "crypto forecast
-        // 2026"). Echoes and low-value queries are dropped; if nothing useful
-        // remains we fall back to the event-oriented composer below.
-        let planned: Vec<String> = planned
-            .into_iter()
-            .filter(|q| !is_echo_query(q, question) && !is_low_value_query(q))
-            .collect();
         let search_queries: Vec<String> = if local_only_question {
-            // Local-only question, no planner call, no fallback query.
             Vec::new()
-        } else if !planned.is_empty() {
-            planned
         } else {
-            // Planner unavailable/failed/echoed — compose a keyword query from the
-            // detected symbols + topic instead of searching the raw user text.
-            fallback_search_queries(&question_lower, &detected)
+            match plan_web_search(&client, &config.gemini_api_key, question, &detected).await {
+                // A definitive NO_SEARCH is authoritative: no search and no
+                // summarizer AI calls.
+                PlanDecision::NoSearch => Vec::new(),
+                PlanDecision::Search(planned) => {
+                    // Sanity-filter planner output: weak planner models sometimes
+                    // echo the user's question verbatim instead of composing an
+                    // English query, or emit useless generic searches ("why did
+                    // BTC fall", "crypto forecast 2026"). Echoes and low-value
+                    // queries are dropped; if nothing useful remains we fall back
+                    // to the event-oriented composer below.
+                    let filtered: Vec<String> = planned
+                        .into_iter()
+                        .filter(|q| !is_echo_query(q, question) && !is_low_value_query(q))
+                        .collect();
+                    if !filtered.is_empty() {
+                        filtered
+                    } else {
+                        fallback_search_queries(&question_lower, &detected)
+                    }
+                }
+                // Planner unavailable/failed — compose a keyword query from the
+                // detected symbols + topic instead of searching the raw user text.
+                PlanDecision::Unavailable => fallback_search_queries(&question_lower, &detected),
+            }
         };
         if !search_queries.is_empty() {
             if let Some(tx) = progress_tx.as_ref() {
@@ -404,13 +418,47 @@ pub async fn execute_ask_pipeline(
     let (thread_name, thread_history) = sqlite
         .load_thread_context(user_id, crate::db::threads::THREAD_PROMPT_EXCHANGES)
         .await
-        .unwrap_or_else(|_| (
-            crate::db::threads::DEFAULT_THREAD_NAME.to_string(),
-            Vec::new(),
-        ));
+        .unwrap_or_else(|_| {
+            (
+                crate::db::threads::DEFAULT_THREAD_NAME.to_string(),
+                Vec::new(),
+            )
+        });
     let ask_history_str = format_thread_context(&thread_name, &thread_history);
+    let cc_history_str =
+        format_thread_context_with_limit(&thread_name, &thread_history, THREAD_MSG_CHARS_CC);
 
-    let prompt = build_ask_prompt(
+    tracing::info!(
+        "Ask prompt raw sizes: market={} intel={} news={} calendar={} web={} history_pool={} history_cc={}",
+        market_data.len(),
+        market_intel_context.len(),
+        news_context.len(),
+        calendar_context.len(),
+        web_search_context.len(),
+        ask_history_str.len(),
+        cc_history_str.len()
+    );
+
+    // Two prompts: a large-context one for Command Code DeepSeek Flash (keeps
+    // supplementary local context, fuller news/web and longer dialogue history)
+    // and the tight one for the historical pool whose Groq gate rejects >6k
+    // tokens. The latter is used only if Command Code fails.
+    let cc_prompt = build_ask_prompt_with_budget(
+        &question,
+        &portfolio_context,
+        &market_data,
+        &market_intel_context,
+        &news_context,
+        &calendar_context,
+        &web_search_context,
+        &current_date,
+        reply_context.as_deref(),
+        (!cc_history_str.is_empty()).then_some(cc_history_str.as_str()),
+        &memory_context,
+        &preferred_lang,
+        ASK_CC_PROMPT_CHAR_BUDGET,
+    );
+    let pool_prompt = build_ask_prompt(
         &question,
         &portfolio_context,
         &market_data,
@@ -423,6 +471,13 @@ pub async fn execute_ask_pipeline(
         (!ask_history_str.is_empty()).then_some(ask_history_str.as_str()),
         &memory_context,
         &preferred_lang,
+    );
+    tracing::info!(
+        "Ask prompt built: cc={} chars (budget {}), pool={} chars (budget {})",
+        cc_prompt.len(),
+        ASK_CC_PROMPT_CHAR_BUDGET,
+        pool_prompt.len(),
+        ASK_POOL_PROMPT_CHAR_BUDGET
     );
 
     let preferred_model = store.read(user_id, |p| p.settings.ai_model_override.clone());
@@ -439,26 +494,73 @@ pub async fn execute_ask_pipeline(
         ))
     } else {
         let ai_budget = budget_slice(remaining(), ASK_FIRST_CALL_SECS);
-        match tokio::time::timeout(
-            ai_budget,
-            crate::crypto::ai::pipeline::call_with_critic_budget(
-                &client,
-                &config.gemini_api_key,
-                &prompt,
-                preferred_model.as_deref(),
-                false, // is_json = false
-                true,  // append_footer = true
-                sqlite.clone(),
-                ai_budget,
-            ),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => Err(anyhow::anyhow!(
-                "AI pipeline timed out after {}s — please try again.",
-                ASK_FIRST_CALL_SECS
-            )),
+        let cc_budget = std::cmp::min(ai_budget, std::time::Duration::from_secs(ASK_CC_FIRST_SECS));
+        let ai_started = std::time::Instant::now();
+
+        // High-priority path: Command Code DeepSeek Flash handles direct /ask.
+        // On any failure (no key, budget, timeout, bad answer) fall back to the
+        // historical free/paid pool within the remaining time slice.
+        let cc_result = if crate::crypto::ai::commandcode::is_configured() {
+            Some(
+                match tokio::time::timeout(
+                    cc_budget,
+                    crate::crypto::ai::commandcode::complete(
+                        crate::crypto::ai::commandcode::Purpose::Ask,
+                        &cc_prompt,
+                        None,
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "CommandCode timed out after {}s",
+                        cc_budget.as_secs()
+                    )),
+                },
+            )
+        } else {
+            None
+        };
+
+        let pool_budget = ai_budget.saturating_sub(ai_started.elapsed());
+        match cc_result {
+            Some(Ok(comp)) if !comp.text.trim().is_empty() => {
+                tracing::info!(
+                    "Ask: CommandCode answered via {} ({} tokens, {} cached)",
+                    comp.model,
+                    comp.tokens,
+                    comp.cached_tokens
+                );
+                Ok(format!(
+                    "{}\n\n_Gen: {} (CommandCode)_",
+                    comp.text.trim(),
+                    comp.model
+                ))
+            }
+            other => {
+                if let Some(Err(e)) = &other {
+                    tracing::warn!(
+                        "Ask: CommandCode attempt failed ({}); falling back to pool",
+                        crate::format::redact_secrets(&e.to_string())
+                    );
+                }
+                if pool_budget < std::time::Duration::from_secs(10) {
+                    Err(anyhow::anyhow!(
+                        "Ask: CommandCode failed and no time left for the AI pool"
+                    ))
+                } else {
+                    pool_answer(
+                        &client,
+                        &config,
+                        &pool_prompt,
+                        preferred_model.as_deref(),
+                        sqlite.clone(),
+                        pool_budget,
+                    )
+                    .await
+                }
+            }
         }
     };
 
@@ -481,12 +583,14 @@ pub async fn execute_ask_pipeline(
                     &config.gemini_api_key,
                     question,
                     &detected,
-                    &prompt,
+                    &cc_prompt,
+                    &pool_prompt,
                     first,
                     progress_tx.as_ref(),
                     local_only,
                     preferred_model.as_deref(),
                     sqlite.clone(),
+                    true, // manual /ask: Command Code goes first
                 ),
             )
             .await
@@ -541,10 +645,48 @@ pub async fn execute_ask_pipeline(
     // to a previous answer or just asking the next question continues the same
     // frame until the user switches threads.
     if let Ok(answer) = &final_answer {
-        let _ = sqlite.append_thread_exchange(user_id, question, answer).await;
+        let _ = sqlite
+            .append_thread_exchange(user_id, question, answer)
+            .await;
     }
 
     final_answer
+}
+
+/// Historical generator+critic pool path, bounded by `budget`.
+///
+/// Used as the fallback whenever Command Code is unavailable, over budget,
+/// timed out, or returned an empty answer.
+async fn pool_answer(
+    client: &reqwest::Client,
+    config: &Config,
+    prompt: &str,
+    preferred_model: Option<&str>,
+    sqlite: Arc<crate::db::SqliteStore>,
+    budget: std::time::Duration,
+) -> anyhow::Result<String> {
+    let cap_secs = budget.as_secs();
+    match tokio::time::timeout(
+        budget,
+        crate::crypto::ai::pipeline::call_with_critic_budget(
+            client,
+            &config.gemini_api_key,
+            prompt,
+            preferred_model,
+            false, // is_json = false
+            true,  // append_footer = true
+            sqlite,
+            budget,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(anyhow::anyhow!(
+            "AI pipeline timed out after {}s — please try again.",
+            cap_secs
+        )),
+    }
 }
 
 /// Deterministic answer used when every AI provider is out of free quota.

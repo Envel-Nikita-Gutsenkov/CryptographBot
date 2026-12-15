@@ -76,7 +76,9 @@ pub async fn handle_settings(
 
     bot.send_message(msg.chat.id, text)
         .parse_mode(ParseMode::MarkdownV2)
-        .reply_markup(settings_menu(backup_on, &display, &quiet_str, &lang, &tz_str))
+        .reply_markup(settings_menu(
+            backup_on, &display, &quiet_str, &lang, &tz_str,
+        ))
         .await?;
     Ok(())
 }
@@ -230,7 +232,9 @@ pub async fn handle_setting_toggle(
     let _ = bot
         .edit_message_text(msg.chat.id, msg.id, text)
         .parse_mode(ParseMode::MarkdownV2)
-        .reply_markup(settings_menu(backup_on, &display, &quiet_str, &lang, &tz_str))
+        .reply_markup(settings_menu(
+            backup_on, &display, &quiet_str, &lang, &tz_str,
+        ))
         .await;
 
     Ok(())
@@ -488,17 +492,19 @@ async fn format_stats_menu(sqlite: &crate::db::SqliteStore) -> anyhow::Result<St
         out.push_str("*No data available yet. Please wait 5 minutes.*");
     }
 
-    // ── Paid usage (DeepSeek) ──────────────────────────────────────────────
-    if let Ok((used_tokens, used_reqs)) = sqlite.get_monthly_usage("deepseek") {
-        out.push_str("## 💰 Paid Usage (DeepSeek)\n\n");
-        let token_budget: i64 = std::env::var("DEEPSEEK_MONTHLY_TOKEN_BUDGET")
+    // ── Paid usage (CommandCode) ───────────────────────────────────────────
+    // DeepSeek Platform API is disabled; DeepSeek is served via Command Code,
+    // whose budget is metered under the "commandcode" monthly-usage key.
+    if let Ok((used_tokens, used_reqs)) = sqlite.get_monthly_usage("commandcode") {
+        out.push_str("## 💰 Paid Usage (CommandCode)\n\n");
+        let token_budget: i64 = std::env::var("COMMANDCODE_MONTHLY_TOKEN_BUDGET")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3_000_000);
-        let req_budget: i64 = std::env::var("DEEPSEEK_MONTHLY_REQ_BUDGET")
+            .unwrap_or(10_000_000);
+        let req_budget: i64 = std::env::var("COMMANDCODE_MONTHLY_REQ_BUDGET")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(150);
+            .unwrap_or(500);
         let token_pct = if token_budget > 0 {
             used_tokens * 100 / token_budget
         } else {

@@ -761,13 +761,18 @@ mod tests {
             if samples.is_empty() {
                 continue;
             }
-            let base_up = samples.iter().filter(|(_, r)| *r > 0.0).count() as f64
-                / samples.len() as f64;
+            let base_up =
+                samples.iter().filter(|(_, r)| *r > 0.0).count() as f64 / samples.len() as f64;
             let base_ret = samples.iter().map(|(_, r)| r).sum::<f64>() / samples.len() as f64;
-            println!("\n=== {coin} === origins={} base P(up)={:.3} base mean={:+.2}%",
-                samples.len(), base_up, base_ret);
+            println!(
+                "\n=== {coin} === origins={} base P(up)={:.3} base mean={:+.2}%",
+                samples.len(),
+                base_up,
+                base_ret
+            );
             for (lo, hi) in [(60u8, 101u8), (35, 60), (20, 35), (0, 20)] {
-                let g: Vec<&(u8, f64)> = samples.iter()
+                let g: Vec<&(u8, f64)> = samples
+                    .iter()
                     .filter(|(s, _)| *s >= lo && *s < hi)
                     .collect();
                 if g.is_empty() {

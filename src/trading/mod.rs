@@ -54,15 +54,15 @@ pub use bottom::{bottom_signal, BottomSignal, BottomVerdict, Hit};
 #[allow(unused_imports)]
 pub use debate::{build_sell_debate_prompt, parse_verdict, run_sell_debate, DebateOutcome};
 #[allow(unused_imports)]
+pub use decision::{
+    rank as rank_decisions, render_html as render_decision_board,
+    render_verify as render_decision_verify, verify_entry_signal, Action,
+    Decision as BoardDecision, Level, VerifyReport,
+};
+#[allow(unused_imports)]
 pub use dex::{
     build_swap_payload, quote_blocking, reconcile_fill, token_address, Chain, FillRecord,
     SwapQuote, SwapSide,
-};
-#[allow(unused_imports)]
-pub use decision::{
-    rank as rank_decisions, render_html as render_decision_board,
-    render_verify as render_decision_verify, verify_entry_signal, Action, Decision as BoardDecision,
-    Level, VerifyReport,
 };
 #[allow(unused_imports)]
 pub use dipzones::{dip_report, DipReport, DipVerdict, DipZone};

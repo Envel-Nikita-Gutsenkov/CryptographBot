@@ -31,6 +31,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok()
         .map(Arc::new);
 
+    // Manual CLI invocations are metered against the paid CommandCode budget
+    // just like the live bot; without this a one-shot `ask` process would run
+    // RAM-only and never charge the monthly 10M token cap.
+    ai::commandcode_budget::CommandCodeBudget::instance().init(sqlite_store_opt.clone());
+
     let client = Arc::new(CryptoClient::new(
         &config.cmc_api_key,
         &config.coingecko_api_key,

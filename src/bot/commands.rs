@@ -66,7 +66,9 @@ pub enum Command {
         description = "Dialogue threads: /thread | new [name] | use N | rename N name | del N"
     )]
     Thread(String),
-    #[command(description = "Key dates: /calendar [days] — FOMC, CPI, options expiry (Minsk time)")]
+    #[command(
+        description = "Key dates: /calendar [days] — FOMC, CPI, options expiry (Minsk time)"
+    )]
     Calendar(String),
     #[command(description = "Forecast: /forecast BTC | horizons 1/3/5/7/14/30/90/180d")]
     Forecast(String),
@@ -82,9 +84,7 @@ pub enum Command {
         description = "One-screen plan: /analyze BTC | spot vs avg, real top-up levels, verdict"
     )]
     Analyze(String),
-    #[command(
-        description = "Buy ladder: limit traps below spot: /ladder [SYMS] [BUDGET]"
-    )]
+    #[command(description = "Buy ladder: limit traps below spot: /ladder [SYMS] [BUDGET]")]
     Ladder(String),
     #[command(
         description = "Decision board for all coins: /decide | buy/scale/wait/hold + best entry now"

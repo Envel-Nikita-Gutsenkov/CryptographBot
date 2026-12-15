@@ -317,9 +317,10 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::query_param("symbol", "NOPEUSDT"))
-            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
-                serde_json::json!({"code": -1121, "msg": "Invalid symbol."}),
-            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"code": -1121, "msg": "Invalid symbol."})),
+            )
             .mount(&server)
             .await;
 
@@ -351,30 +352,32 @@ mod tests {
 
         wiremock::Mock::given(method("GET"))
             .and(query_param("symbols", "[\"BTCUSDT\",\"FAKECOINUSDT\"]"))
-            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
-                serde_json::json!({"code": -1121, "msg": "Invalid symbol."}),
-            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"code": -1121, "msg": "Invalid symbol."})),
+            )
             .mount(&server)
             .await;
 
         wiremock::Mock::given(method("GET"))
             .and(query_param("symbol", "BTCUSDT"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "symbol": "BTCUSDT",
                     "lastPrice": "50000.00",
                     "priceChangePercent": "1.0",
                     "quoteVolume": "1000.0"
-                }),
-            ))
+                })),
+            )
             .mount(&server)
             .await;
 
         wiremock::Mock::given(method("GET"))
             .and(query_param("symbol", "FAKECOINUSDT"))
-            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
-                serde_json::json!({"code": -1121, "msg": "Invalid symbol."}),
-            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"code": -1121, "msg": "Invalid symbol."})),
+            )
             .mount(&server)
             .await;
 

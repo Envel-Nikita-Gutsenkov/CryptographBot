@@ -967,7 +967,10 @@ mod tests {
         let future = Utc::now() + Duration::days(30);
         let s = fmt_expiry(&sample_goal(Some(future), false));
         assert!(s.starts_with(" · until "), "got {s:?}");
-        assert!(s.ends_with(&future.format("%d.%m.%Y").to_string()), "got {s:?}");
+        assert!(
+            s.ends_with(&future.format("%d.%m.%Y").to_string()),
+            "got {s:?}"
+        );
 
         // Past but not done: must read `expired`, not a misleading `until`.
         let past = Utc::now() - Duration::days(5);

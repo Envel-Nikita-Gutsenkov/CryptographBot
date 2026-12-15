@@ -75,8 +75,7 @@ impl PortfolioPatch {
             m.new_amount
                 .map(|a| a.is_finite() && a > 0.0)
                 .unwrap_or(true)
-                && m
-                    .new_cost_usd
+                && m.new_cost_usd
                     .map(|c| c.is_finite() && c > 0.0)
                     .unwrap_or(true)
         });
@@ -98,13 +97,18 @@ pub struct PendingPatch {
     pub user_id: u64,
     pub patch: PortfolioPatch,
     pub expires_at: std::time::Instant,
+    /// Fingerprint of the portfolio state the preview was built from. If the
+    /// portfolio changes before the user presses Apply, the preview is stale
+    /// and must be regenerated instead of overwriting newer changes.
+    pub portfolio_fingerprint: u64,
 }
 
 impl PendingPatch {
-    pub fn new(user_id: u64, patch: PortfolioPatch) -> Self {
+    pub fn new(user_id: u64, patch: PortfolioPatch, portfolio_fingerprint: u64) -> Self {
         Self {
             user_id,
             patch,
+            portfolio_fingerprint,
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(600),
         }
     }

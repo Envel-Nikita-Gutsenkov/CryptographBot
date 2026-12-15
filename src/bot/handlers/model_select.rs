@@ -444,8 +444,14 @@ mod tests {
         assert!(text.contains("1/3 ok"), "got: {text}");
         assert!(text.contains("quota/429"));
         assert!(text.contains("no credits"));
-        assert!(text.contains("<b>Failures</b>"), "bold tag must survive: {text}");
-        assert!(!text.contains("&lt;b&gt;"), "tag must not be escaped: {text}");
+        assert!(
+            text.contains("<b>Failures</b>"),
+            "bold tag must survive: {text}"
+        );
+        assert!(
+            !text.contains("&lt;b&gt;"),
+            "tag must not be escaped: {text}"
+        );
         // Raw provider error stays visible for diagnosis.
         assert!(text.contains("quota exceeded"));
     }

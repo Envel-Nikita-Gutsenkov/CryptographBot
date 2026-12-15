@@ -16,19 +16,11 @@ use teloxide::prelude::*;
 use tracing::{info, warn};
 
 use crate::{
-    bot::{
-        handlers::{build_dip_report_and_closes},
-        keyboards,
-    },
+    bot::{handlers::build_dip_report_and_closes, keyboards},
     config::Config,
     crypto::CryptoClient,
     db::{SqliteStore, Store},
-    trading::{
-        bottom::bottom_signal,
-        decision::entry_policy,
-        sniper::CapBand,
-        DipVerdict,
-    },
+    trading::{bottom::bottom_signal, decision::entry_policy, sniper::CapBand, DipVerdict},
 };
 
 /// Daily cadence. The first scan waits a little so it does not compete with the
@@ -169,20 +161,19 @@ async fn scan(
 ) -> anyhow::Result<()> {
     let now = Utc::now();
     for user_id in store.all_user_ids() {
-        let (dip_enabled, sniper_enabled, quiet, symbols) =
-            store.read(user_id, |p| {
-                let mut watch = p.settings.default_watchlist.clone();
-                watch.extend(p.holdings_by_symbol().into_keys());
-                watch.sort();
-                watch.dedup();
-                watch.truncate(MAX_SYMBOLS);
-                (
-                    p.settings.dip_alert_enabled,
-                    p.settings.sniper_alerts_enabled,
-                    p.settings.in_quiet_hours(p.settings.local_hour()),
-                    watch,
-                )
-            });
+        let (dip_enabled, sniper_enabled, quiet, symbols) = store.read(user_id, |p| {
+            let mut watch = p.settings.default_watchlist.clone();
+            watch.extend(p.holdings_by_symbol().into_keys());
+            watch.sort();
+            watch.dedup();
+            watch.truncate(MAX_SYMBOLS);
+            (
+                p.settings.dip_alert_enabled,
+                p.settings.sniper_alerts_enabled,
+                p.settings.in_quiet_hours(p.settings.local_hour()),
+                watch,
+            )
+        });
         if symbols.is_empty() || (!dip_enabled && !sniper_enabled) {
             continue;
         }

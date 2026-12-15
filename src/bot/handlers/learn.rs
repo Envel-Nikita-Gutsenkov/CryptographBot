@@ -103,10 +103,7 @@ const STEPS: &[Step] = &[
         body: "A watcher-style digest across many trusted feeds, ranked by relevance to your \
                holdings and watchlist. Per-symbol news is strict: it only shows headlines that \
                actually mention the coin.",
-        examples: &[
-            "/news — full digest",
-            "/news BTC — BTC-only headlines",
-        ],
+        examples: &["/news — full digest", "/news BTC — BTC-only headlines"],
     },
     Step {
         title: "8/8 · Settings & power features",
@@ -133,7 +130,9 @@ fn step_text(i: usize) -> String {
 }
 
 fn html(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn step_keyboard(i: usize) -> InlineKeyboardMarkup {
@@ -155,7 +154,10 @@ fn step_keyboard(i: usize) -> InlineKeyboardMarkup {
         rows.push(nav);
     }
     if i + 1 == STEPS.len() {
-        rows.push(vec![InlineKeyboardButton::callback("🎉 Finish", "learn:done")]);
+        rows.push(vec![InlineKeyboardButton::callback(
+            "🎉 Finish",
+            "learn:done",
+        )]);
     }
     rows.push(vec![
         InlineKeyboardButton::callback("🎓 Restart", "learn:step:0"),
@@ -175,7 +177,10 @@ fn intro_text() -> String {
 
 fn intro_keyboard() -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![
-        vec![InlineKeyboardButton::callback("▶ Start tour", "learn:step:0")],
+        vec![InlineKeyboardButton::callback(
+            "▶ Start tour",
+            "learn:step:0",
+        )],
         vec![
             InlineKeyboardButton::callback("📚 Command reference", "learn:help"),
             InlineKeyboardButton::callback("🏠 Menu", "menu"),
@@ -206,13 +211,19 @@ pub async fn handle_learn_callback(
     };
 
     let (text, kb) = match data {
-        "learn:step:0" => (format!("{}\n\n{}", intro_text(), step_text(0)), step_keyboard(0)),
+        "learn:step:0" => (
+            format!("{}\n\n{}", intro_text(), step_text(0)),
+            step_keyboard(0),
+        ),
         "learn:help" => (
             "📚 Type <code>/help</code> for the full command reference — it is split into \
              market, portfolio, AI, trading and system sections."
                 .to_string(),
             InlineKeyboardMarkup::new(vec![
-                vec![InlineKeyboardButton::callback("▶ Resume tour", "learn:step:0")],
+                vec![InlineKeyboardButton::callback(
+                    "▶ Resume tour",
+                    "learn:step:0",
+                )],
                 vec![InlineKeyboardButton::callback("🏠 Menu", "menu")],
             ]),
         ),
@@ -221,12 +232,10 @@ pub async fn handle_learn_callback(
              <code>/goal want to spend $N on crypto this month</code> so the bot starts \
              watching for you.\n\nType <code>/help</code> anytime."
                 .to_string(),
-            InlineKeyboardMarkup::new(vec![
-                vec![
-                    InlineKeyboardButton::callback("🎓 Restart", "learn:step:0"),
-                    InlineKeyboardButton::callback("🏠 Menu", "menu"),
-                ],
-            ]),
+            InlineKeyboardMarkup::new(vec![vec![
+                InlineKeyboardButton::callback("🎓 Restart", "learn:step:0"),
+                InlineKeyboardButton::callback("🏠 Menu", "menu"),
+            ]]),
         ),
         other => {
             let idx = other

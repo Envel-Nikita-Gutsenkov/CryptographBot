@@ -1,4 +1,5 @@
 pub mod client;
+pub mod commandcode;
 pub mod commandcode_budget;
 pub mod deepseek_budget;
 pub mod dip_worker;

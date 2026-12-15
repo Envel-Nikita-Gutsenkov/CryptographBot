@@ -202,7 +202,6 @@ pub fn prepare(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-
 /// Escape every reserved character so `text` renders literally under
 /// MarkdownV2. Existing backslash escapes are preserved.
 pub fn escape(text: &str) -> String {
@@ -328,7 +327,10 @@ mod tests {
                 Some('\'') => out.push('\''),
                 Some('\n') => {
                     // Backslash-newline: drop the newline and leading indentation.
-                    while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n') | Some('\r')) {
+                    while matches!(
+                        chars.peek(),
+                        Some(' ') | Some('\t') | Some('\n') | Some('\r')
+                    ) {
                         chars.next();
                     }
                 }

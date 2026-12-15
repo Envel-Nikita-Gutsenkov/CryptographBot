@@ -84,7 +84,11 @@ fn normalize_dash_flag(token: String) -> String {
     let trimmed = token.trim_start_matches(['\u{2014}', '\u{2013}', '\u{2212}']);
     if trimmed.len() != token.len()
         && !trimmed.is_empty()
-        && trimmed.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        && trimmed
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic())
+            .unwrap_or(false)
     {
         format!("--{trimmed}")
     } else {
@@ -599,7 +603,13 @@ mod tests {
         let tokens = parts("add —name основная_задача —assets ETH/SOL/LINK");
         assert_eq!(
             tokens,
-            vec!["add", "--name", "основная_задача", "--assets", "ETH/SOL/LINK"]
+            vec![
+                "add",
+                "--name",
+                "основная_задача",
+                "--assets",
+                "ETH/SOL/LINK"
+            ]
         );
         let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         assert_eq!(flag_str(&refs, "--name"), Some("основная_задача"));
@@ -613,7 +623,10 @@ mod tests {
     fn positional_name_and_assets_are_detected() {
         let tokens = parts("add основная_задача ETH/SOL/LINK");
         let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        assert_eq!(task_positionals(&refs), vec!["основная_задача", "ETH/SOL/LINK"]);
+        assert_eq!(
+            task_positionals(&refs),
+            vec!["основная_задача", "ETH/SOL/LINK"]
+        );
         // Flag values are not mistaken for positionals.
         let tokens = parts("add --name \"DCA BTC\" --budget 200");
         let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();

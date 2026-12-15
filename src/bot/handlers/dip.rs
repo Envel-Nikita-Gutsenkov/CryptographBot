@@ -31,9 +31,11 @@ pub async fn build_dip_report(
     live_price: Option<f64>,
     avg_entry: Option<f64>,
 ) -> anyhow::Result<DipReport> {
-    Ok(build_dip_report_and_closes(symbol, cmc, sqlite, live_price, avg_entry)
-        .await?
-        .0)
+    Ok(
+        build_dip_report_and_closes(symbol, cmc, sqlite, live_price, avg_entry)
+            .await?
+            .0,
+    )
 }
 
 /// Like [`build_dip_report`] but also hands back the daily closes it used, so a
@@ -134,7 +136,8 @@ pub async fn handle_dip_cmd(
 
     for sym in &symbols {
         let avg = store.read(user_id, |p| p.avg_buy_price(sym));
-        let (text, journal) = match build_dip_report(sym, &cmc, &sqlite, price_for(sym), avg).await {
+        let (text, journal) = match build_dip_report(sym, &cmc, &sqlite, price_for(sym), avg).await
+        {
             Ok(r) => {
                 let zones: Vec<f64> = r.zones.iter().map(|z| z.price).collect();
                 let ctx = serde_json::json!({
@@ -150,7 +153,11 @@ pub async fn handle_dip_cmd(
                 .to_string();
                 (
                     r.render_html(),
-                    (format!("{:?}", r.verdict).to_lowercase(), r.reason.clone(), ctx),
+                    (
+                        format!("{:?}", r.verdict).to_lowercase(),
+                        r.reason.clone(),
+                        ctx,
+                    ),
                 )
             }
             Err(e) => {
@@ -162,16 +169,7 @@ pub async fn handle_dip_cmd(
             }
         };
         sqlite.record_journal(
-            user_id,
-            "answer",
-            "/dip",
-            sym,
-            sym,
-            &journal.0,
-            None,
-            &journal.1,
-            &journal.2,
-            &text,
+            user_id, "answer", "/dip", sym, sym, &journal.0, None, &journal.1, &journal.2, &text,
         );
         let sent = bot
             .send_message(ChatId(msg.chat.id.0), &text)

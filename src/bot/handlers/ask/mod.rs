@@ -122,16 +122,7 @@ pub async fn handle_ask_cmd(
                 // Journal the question and the answer the user actually saw, so
                 // the bot's replies can be audited later without the live logs.
                 sqlite.record_journal(
-                    user_id,
-                    "answer",
-                    "/ask",
-                    &question,
-                    "",
-                    "",
-                    None,
-                    "",
-                    "{}",
-                    &answer,
+                    user_id, "answer", "/ask", &question, "", "", None, "", "{}", &answer,
                 );
                 if let Err(e) = crate::bot::handlers::ai::send_rich_message_via_api(
                     &bot_task,
@@ -339,20 +330,37 @@ pub async fn run_cli_ask(
     Ok(())
 }
 
+/// Per-message character cap for the dialogue history shown to the historical
+/// free/paid pool (tight window).
+pub const THREAD_MSG_CHARS_POOL: usize = 500;
+/// Per-message character cap for the Command Code DeepSeek path. Its large
+/// context can carry the previous answer in full detail instead of a snippet.
+pub const THREAD_MSG_CHARS_CC: usize = 1_500;
+
 /// Render the active thread's frame + its last exchanges for the prompt.
 /// Unlike [`format_ask_history`] this does not re-cap the number of exchanges
 /// (the caller already loads a bounded window) and it prefixes the thread name
 /// so the model knows which conversation it is continuing. Each message is
 /// truncated to keep the injected block economical.
 pub fn format_thread_context(name: &str, history: &[(String, String)]) -> String {
-    const MAX_CHARS: usize = 500;
+    format_thread_context_with_limit(name, history, THREAD_MSG_CHARS_POOL)
+}
+
+/// Same as [`format_thread_context`], with an explicit per-message character
+/// limit. Large-context providers use a larger limit so earlier answers are
+/// preserved instead of being cut to a 500-char snippet.
+pub fn format_thread_context_with_limit(
+    name: &str,
+    history: &[(String, String)],
+    max_chars: usize,
+) -> String {
     if history.is_empty() {
         return String::new();
     }
     let trunc = |s: &str| -> String {
         let chars: Vec<char> = s.chars().collect();
-        if chars.len() > MAX_CHARS {
-            let mut t: String = chars.into_iter().take(MAX_CHARS).collect();
+        if chars.len() > max_chars {
+            let mut t: String = chars.into_iter().take(max_chars).collect();
             t.push_str("... (truncated)");
             t
         } else {
@@ -392,6 +400,23 @@ pub fn format_ask_history(history: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_context_limit_is_configurable_for_large_context_models() {
+        // 1 000 chars: over the 500-char pool cap, under the 1 500-char CC cap.
+        let history = vec![(
+            "q".to_string(),
+            "x".repeat(1_000),
+        )];
+        let pool = format_thread_context("main", &history);
+        assert!(pool.contains("... (truncated)"));
+        assert!(pool.len() < 800, "pool history leaked past 500-char cap: {}", pool.len());
+
+        let cc = format_thread_context_with_limit("main", &history, THREAD_MSG_CHARS_CC);
+        assert!(!cc.contains("... (truncated)"), "cc must keep a 1000-char answer whole");
+        assert!(cc.contains(&"x".repeat(1_000)), "cc history must keep 1000 chars");
+        assert!(cc.len() > 1_000 && cc.len() < 1_200);
+    }
 
     #[test]
     fn ask_history_format_bounds_and_order() {

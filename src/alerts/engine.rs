@@ -180,10 +180,8 @@ async fn process_user(
         let mut price_context = String::from("(no live prices available)");
         if !price_refs.is_empty() {
             if let Ok(live) = cmc.get_quotes(&price_refs).await {
-                let present: std::collections::HashSet<String> = live
-                    .iter()
-                    .map(|q| q.symbol.to_uppercase())
-                    .collect();
+                let present: std::collections::HashSet<String> =
+                    live.iter().map(|q| q.symbol.to_uppercase()).collect();
                 let mut priced: Vec<String> = live
                     .iter()
                     .map(|q| format!("• {}: ${}", q.symbol, fmt_price(q.price_usd)))
@@ -281,7 +279,9 @@ async fn process_user(
 }
 
 fn is_quiet_hour(store: &Store, user_id: u64) -> bool {
-    store.read(user_id, |p| p.settings.in_quiet_hours(p.settings.local_hour()))
+    store.read(user_id, |p| {
+        p.settings.in_quiet_hours(p.settings.local_hour())
+    })
 }
 
 fn build_alert_message(rule: &crate::models::AlertRule, quote: &crate::models::CmcQuote) -> String {
@@ -414,9 +414,7 @@ pub(crate) fn build_user_context(store: &Store, user_id: u64) -> (String, String
         for (sym, amt) in &holdings_by_sym {
             let avg = p
                 .avg_buy_price(sym)
-                .map(|a| {
-                    format!("avg buy: ${}", crate::format::format_thousands(a, 2))
-                })
+                .map(|a| format!("avg buy: ${}", crate::format::format_thousands(a, 2)))
                 .unwrap_or_default();
             lines.push(format!("• {sym}: {amt:.6} ({avg})"));
         }

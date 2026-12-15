@@ -21,7 +21,10 @@
 //! No network, no clock, no randomness — so the whole thing is unit-tested.
 
 use crate::models::onchain::{DerivativesRead, DerivativesSignal, OnChainMetrics};
-use crate::trading::{dipzones::touch_probability, forecast::{cone_sigma_h, Forecast}};
+use crate::trading::{
+    dipzones::touch_probability,
+    forecast::{cone_sigma_h, Forecast},
+};
 
 /// Horizon over which a limit "trap" is expected to fill. Two weeks is a
 /// realistic window for a resting buy limit; at the same touch probability a
@@ -1048,7 +1051,16 @@ mod tests {
         // a visibly larger position than the user actually has.
         let history = series(400, 100.0, 0.05);
         let f = forecast_for(&history);
-        let r = sniper_report(&f, &history, None, None, Some(100.0), 0.00740318, 0.0, false);
+        let r = sniper_report(
+            &f,
+            &history,
+            None,
+            None,
+            Some(100.0),
+            0.00740318,
+            0.0,
+            false,
+        );
         let html = r.render_html(false);
         assert!(html.contains("0.00740318 TEST"), "html = {html}");
         assert!(!html.contains("pos 0.01 "), "html = {html}");
@@ -1174,7 +1186,16 @@ mod tests {
             .iter()
             .map(|b| b.limit_price)
             .fold(f64::INFINITY, f64::min);
-        let r_up = sniper_report(&f, &history, None, None, Some(deepest * 0.9), 1.0, 1000.0, true);
+        let r_up = sniper_report(
+            &f,
+            &history,
+            None,
+            None,
+            Some(deepest * 0.9),
+            1.0,
+            1000.0,
+            true,
+        );
         assert!(r_up.all_bids_above_avg());
         assert!(
             r_up.verdict(false).contains("average up"),

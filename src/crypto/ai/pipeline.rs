@@ -602,6 +602,12 @@ pub async fn race_dynamic_generators(
                 super::pools::record_successful_model(&model);
                 successful.push((model, draft));
                 if successful.len() >= 2 {
+                    // Cancel still-running calls: dropping a Tokio JoinHandle
+                    // only detaches it, so the losing generator would keep
+                    // burning provider quota after the answer is already chosen.
+                    for task in tasks.iter() {
+                        task.abort();
+                    }
                     let (m0, d0) = successful.remove(0);
                     let (m1, d1) = successful.remove(0);
                     return Ok((d0, d1, m0, m1));

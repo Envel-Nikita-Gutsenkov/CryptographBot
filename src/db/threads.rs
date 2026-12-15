@@ -487,7 +487,10 @@ mod tests {
             assert_eq!(name, DEFAULT_THREAD_NAME);
             assert_eq!(ctx.len(), THREAD_PROMPT_EXCHANGES);
             // The newest exchange is last.
-            assert_eq!(ctx.last().unwrap().0, format!("q{}", THREAD_PROMPT_EXCHANGES + 3));
+            assert_eq!(
+                ctx.last().unwrap().0,
+                format!("q{}", THREAD_PROMPT_EXCHANGES + 3)
+            );
 
             // A second thread becomes active; the first is untouched.
             let id2 = store.thread_create(user, "План входа").await.unwrap();

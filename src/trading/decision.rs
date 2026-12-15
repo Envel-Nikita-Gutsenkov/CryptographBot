@@ -174,9 +174,7 @@ pub fn entry_policy(closes: &[f64]) -> EntryPolicy {
     let mean_excess = |uptrend: bool| -> Option<f64> {
         let vals: Vec<f64> = POLICY_HORIZONS
             .iter()
-            .filter_map(|&h| {
-                verify_entry_signal(closes, h, Some(uptrend)).map(|r| r.excess_pct)
-            })
+            .filter_map(|&h| verify_entry_signal(closes, h, Some(uptrend)).map(|r| r.excess_pct))
             .collect();
         if vals.is_empty() {
             None
@@ -491,7 +489,11 @@ fn coin_line(d: &Decision, ru: bool) -> String {
     }
     if let Some(days) = d.last_topup_days {
         details.push(if ru {
-            if days <= 0 { "докупка сегодня".to_string() } else { format!("докупка {days}д назад") }
+            if days <= 0 {
+                "докупка сегодня".to_string()
+            } else {
+                format!("докупка {days}д назад")
+            }
         } else if days <= 0 {
             "bought today".to_string()
         } else {
@@ -632,8 +634,6 @@ pub fn render_html(decisions: &[Decision], skipped: &[(String, String)], ru: boo
     });
     out
 }
-
-
 
 // ── History verification ────────────────────────────────────────────────────
 //
@@ -845,7 +845,11 @@ pub async fn run_cli_decide(
             continue;
         }
         match crate::bot::handlers::build_dip_report_closes_forecast(
-            &sym, &cmc, &sqlite, price_for(&sym), None,
+            &sym,
+            &cmc,
+            &sqlite,
+            price_for(&sym),
+            None,
         )
         .await
         {
@@ -853,7 +857,14 @@ pub async fn run_cli_decide(
                 let policy = entry_policy(&closes);
                 let mut d = Decision::from_report_with_forecast(&report, policy, &forecast);
                 if let Ok(b) = crate::bot::handlers::build_bottom_signal(
-                    &sym, &cmc, &sqlite, price_for(&sym), None, 0.0, 0.0, false,
+                    &sym,
+                    &cmc,
+                    &sqlite,
+                    price_for(&sym),
+                    None,
+                    0.0,
+                    0.0,
+                    false,
                 )
                 .await
                 {
@@ -885,7 +896,11 @@ pub async fn run_cli_verify(symbols: Vec<String>) -> anyhow::Result<()> {
         let history = match crate::trading::backtest::fetch_history(&sym, from, today).await {
             Ok(h) if h.len() > VERIFY_SMA_DAYS + 31 => h,
             Ok(h) => {
-                println!("⚠️ {sym}: only {} bars, need {}+", h.len(), VERIFY_SMA_DAYS + 31);
+                println!(
+                    "⚠️ {sym}: only {} bars, need {}+",
+                    h.len(),
+                    VERIFY_SMA_DAYS + 31
+                );
                 continue;
             }
             Err(e) => {
@@ -899,11 +914,17 @@ pub async fn run_cli_verify(symbols: Vec<String>) -> anyhow::Result<()> {
             let knife = verify_entry_signal(&closes, horizon, Some(false));
             let pull = verify_entry_signal(&closes, horizon, Some(true));
             match knife {
-                Some(v) => println!("  ↓ниже SMA200 {}", strip_tags(&render_verify(&sym, &v, true))),
+                Some(v) => println!(
+                    "  ↓ниже SMA200 {}",
+                    strip_tags(&render_verify(&sym, &v, true))
+                ),
                 None => println!("  ↓ниже SMA200 {horizon}d: нет сигналов"),
             }
             match pull {
-                Some(v) => println!("  ↑выше SMA200 {}", strip_tags(&render_verify(&sym, &v, true))),
+                Some(v) => println!(
+                    "  ↑выше SMA200 {}",
+                    strip_tags(&render_verify(&sym, &v, true))
+                ),
                 None => println!("  ↑выше SMA200 {horizon}d: нет сигналов"),
             }
         }
@@ -1125,13 +1146,15 @@ mod tests {
 
     #[test]
     fn allows_routes_by_regime() {
-        let p = EntryPolicy { knife_ok: false, pullback_ok: true };
+        let p = EntryPolicy {
+            knife_ok: false,
+            pullback_ok: true,
+        };
         assert!(!p.allows(true)); // downtrend -> knife gate
         assert!(p.allows(false)); // uptrend -> pullback open
         assert!(EntryPolicy::permissive().allows(true));
         assert!(EntryPolicy::permissive().allows(false));
     }
-
 
     #[test]
     fn above_trend_keeps_buy() {
@@ -1147,7 +1170,12 @@ mod tests {
     fn declining_history(n: usize, start: f64, end: f64) -> Vec<(i64, f64)> {
         let step = (end / start).powf(1.0 / (n - 1) as f64);
         (0..n)
-            .map(|i| (1_600_000_000 + i as i64 * 86_400, start * step.powi(i as i32)))
+            .map(|i| {
+                (
+                    1_600_000_000 + i as i64 * 86_400,
+                    start * step.powi(i as i32),
+                )
+            })
             .collect()
     }
 
@@ -1200,7 +1228,13 @@ mod tests {
 
     #[test]
     fn no_forecast_means_no_outlook() {
-        let r = report(DipVerdict::Wait { zone_price: Some(0.9) }, 1.0, None);
+        let r = report(
+            DipVerdict::Wait {
+                zone_price: Some(0.9),
+            },
+            1.0,
+            None,
+        );
         let d = Decision::from_report_with_policy(&r, EntryPolicy::permissive());
         assert!(d.outlook.is_none());
     }
@@ -1232,9 +1266,15 @@ mod tests {
         let mut ds = vec![d1, d2];
         rank(&mut ds);
         let html = render_html(&ds, &[], true);
-        println!("\n===== BOARD (plain) =====\n{}\n===== END =====", strip_tags(&html));
+        println!(
+            "\n===== BOARD (plain) =====\n{}\n===== END =====",
+            strip_tags(&html)
+        );
         assert!(html.contains("ожидаемый диапазон"), "{html}");
-        assert!(!html.contains("68%"), "no jargon 68% should leak into the board: {html}");
+        assert!(
+            !html.contains("68%"),
+            "no jargon 68% should leak into the board: {html}"
+        );
         assert!(html.contains("капитуляция"), "{html}");
     }
 
@@ -1356,7 +1396,8 @@ mod tests {
             }
             println!("    ladder @30d (nominal -> empirical):");
             for &q in &[0.5f64, 0.25, 0.10] {
-                let s: Vec<&(f64, bool)> = ladder.iter().filter(|t| (t.0 - q).abs() < 1e-9).collect();
+                let s: Vec<&(f64, bool)> =
+                    ladder.iter().filter(|t| (t.0 - q).abs() < 1e-9).collect();
                 let em = s.iter().filter(|t| t.1).count() as f64 / s.len().max(1) as f64;
                 println!("      q={:.2} n={} emp={:.3}", q, s.len(), em);
             }
@@ -1372,7 +1413,9 @@ mod tests {
         use crate::trading::history_file::load_history;
         let mut ds = Vec::new();
         for coin in ["BTC", "ETH", "SOL", "LINK"] {
-            let Some(hist) = load_history(coin) else { continue };
+            let Some(hist) = load_history(coin) else {
+                continue;
+            };
             let price = hist.last().unwrap().1;
             let f = crate::trading::forecast::forecast(coin, price, &hist);
             let closes: Vec<f64> = hist.iter().map(|&(_, c)| c).collect();
@@ -1388,7 +1431,10 @@ mod tests {
             d.attach_bottom(50);
             ds.push(d);
         }
-        println!("===== REAL BOARD =====\n{}", strip_tags(&render_html(&ds, &[], true)));
+        println!(
+            "===== REAL BOARD =====\n{}",
+            strip_tags(&render_html(&ds, &[], true))
+        );
     }
 
     /// Empirically validate the corridor `/decide` shows, out-of-sample on full

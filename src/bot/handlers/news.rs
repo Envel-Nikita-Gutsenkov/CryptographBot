@@ -231,7 +231,11 @@ fn render_symbol(articles: &[NewsArticle], symbol: &str, limit: usize, russian: 
     out.push_str(&format!(
         "<i>{}</i>\n\n",
         if russian {
-            format!("{} заголовков · {}", articles.len().min(limit), "по свежести")
+            format!(
+                "{} заголовков · {}",
+                articles.len().min(limit),
+                "по свежести"
+            )
         } else {
             format!("{} headlines · newest first", articles.len().min(limit))
         }
@@ -243,9 +247,19 @@ fn render_symbol(articles: &[NewsArticle], symbol: &str, limit: usize, russian: 
         out.push_str(&format!(
             "\n<i>{}</i>\n",
             if russian {
-                format!("ещё {} — /news {} {}", articles.len() - shown, symbol, MAX_LIMIT)
+                format!(
+                    "ещё {} — /news {} {}",
+                    articles.len() - shown,
+                    symbol,
+                    MAX_LIMIT
+                )
             } else {
-                format!("{} more — /news {} {}", articles.len() - shown, symbol, MAX_LIMIT)
+                format!(
+                    "{} more — /news {} {}",
+                    articles.len() - shown,
+                    symbol,
+                    MAX_LIMIT
+                )
             }
         ));
     }
@@ -309,7 +323,11 @@ fn sources_footer(articles: &[NewsArticle], shown: usize, russian: bool) -> Stri
     }
     format!(
         "\n<i>{}: {}</i>",
-        if russian { "источники" } else { "sources" },
+        if russian {
+            "источники"
+        } else {
+            "sources"
+        },
         esc_html(&seen.join(", "))
     )
 }
@@ -317,8 +335,15 @@ fn sources_footer(articles: &[NewsArticle], shown: usize, russian: bool) -> Stri
 fn digest_keyboard(symbol: &str, russian: bool) -> InlineKeyboardMarkup {
     let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
     rows.push(vec![InlineKeyboardButton::callback(
-        if russian { "🔄 Обновить" } else { "🔄 Refresh" },
-        format!("news_select:{}", if symbol.is_empty() { "GENERAL" } else { symbol }),
+        if russian {
+            "🔄 Обновить"
+        } else {
+            "🔄 Refresh"
+        },
+        format!(
+            "news_select:{}",
+            if symbol.is_empty() { "GENERAL" } else { symbol }
+        ),
     )]);
     if symbol != "GENERAL" && !symbol.is_empty() {
         rows.push(vec![InlineKeyboardButton::callback(
@@ -410,7 +435,10 @@ mod tests {
 
     #[test]
     fn digest_renders_numbered_headlines_without_bodies() {
-        let arts = vec![art("Bitcoin ETF inflows", "CoinDesk", 120), art("More BTC", "Decrypt", 5)];
+        let arts = vec![
+            art("Bitcoin ETF inflows", "CoinDesk", 120),
+            art("More BTC", "Decrypt", 5),
+        ];
         let text = render_symbol(&arts, "BTC", 10, false);
         assert!(text.contains("1."));
         assert!(text.contains("CoinDesk"));
