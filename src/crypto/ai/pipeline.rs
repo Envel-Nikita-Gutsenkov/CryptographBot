@@ -342,34 +342,53 @@ pub fn historical_superlative_claims(text: &str) -> Vec<String> {
     found
 }
 
-fn source_supports_historical_claim(source_lower: &str, claim: &str) -> bool {
-    if source_lower.contains(claim) {
-        return true;
+/// Normalise text into lowercase alphanumeric tokens (hyphens split), so
+/// matching does not depend on punctuation or whitespace differences.
+fn claim_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn contains_contiguous(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
     }
-    // Article wording may differ slightly ("lowest level since" vs "lowest
-    // since"); require the key pieces of the claim to be present in source.
-    if claim == "lowest since" || claim == "highest since" {
-        let extreme = claim.split(' ').next().unwrap_or("");
-        return source_lower.contains(extreme) && source_lower.contains("since");
-    }
-    if let Some((year_token, dir)) = claim.split_once(' ') {
-        if year_token.ends_with("year") || year_token.ends_with("yr") {
-            return (source_lower.contains(year_token) && contains_word(source_lower, dir))
-                || (source_lower.contains(year_token)
-                    && (source_lower.contains("lowest") || source_lower.contains("highest")));
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn source_supports_historical_claim(source_words: &[String], claim: &str) -> bool {
+    let needle = claim_tokens(claim);
+    if needle.len() == 2
+        && (needle[0] == "lowest" || needle[0] == "highest")
+        && needle[1] == "since"
+    {
+        // Allow a short gap: "lowest level since" / "lowest close since".
+        for (i, w) in source_words.iter().enumerate() {
+            if w != &needle[0] {
+                continue;
+            }
+            for gap in 1..=2 {
+                if source_words.get(i + gap).map(|s| s.as_str()) == Some("since") {
+                    return true;
+                }
+            }
         }
+        return false;
     }
-    false
+    contains_contiguous(source_words, &needle)
 }
 
 /// True when `summary` contains a historical price-record claim not supported
 /// by `source` (the article digest the summary was built from).
 pub fn has_ungrounded_historical_claims(summary: &str, source: &str) -> bool {
-    let source_lower = source.to_lowercase();
+    let source_words = claim_tokens(source);
     summary.lines().any(|line| {
         historical_superlative_claims(line)
             .iter()
-            .any(|claim| !source_supports_historical_claim(&source_lower, claim))
+            .any(|claim| !source_supports_historical_claim(&source_words, claim))
     })
 }
 
@@ -377,13 +396,13 @@ pub fn has_ungrounded_historical_claims(summary: &str, source: &str) -> bool {
 /// source articles. When `source` is empty (reading a legacy cached summary on
 /// demand) all such unverifiable claims are removed.
 pub fn sanitize_news_summary(summary: &str, source: &str) -> String {
-    let source_lower = source.to_lowercase();
+    let source_words = claim_tokens(source);
     let mut kept = Vec::new();
     let mut dropped = 0usize;
     for line in summary.lines() {
         let unsupported = historical_superlative_claims(line)
             .iter()
-            .any(|claim| !source_supports_historical_claim(&source_lower, claim));
+            .any(|claim| !source_supports_historical_claim(&source_words, claim));
         if unsupported {
             dropped += 1;
         } else {
@@ -976,6 +995,21 @@ mod tests {
         let summary = "- SOL is at its lowest since Nov 2023.";
         assert!(!has_ungrounded_historical_claims(summary, source));
         assert_eq!(sanitize_news_summary(summary, source), summary);
+
+        // "lowest close since" also supports the shorter "lowest since" claim.
+        let source2 = "SOL fell to its lowest close since Nov 2023.";
+        assert!(!has_ungrounded_historical_claims(summary, source2));
+    }
+
+    #[test]
+    fn sanitizer_ignores_unrelated_lowest_and_since_words() {
+        // Separate occurrences somewhere in the feed must not ground a
+        // historical record claim (regression for the broad phrase check).
+        let source = "The exchange fee is the lowest among peers. Volume rose since yesterday.";
+        let summary = "- SOL is at $55.50 (lowest since Nov 2023).";
+        assert!(has_ungrounded_historical_claims(summary, source));
+        let clean = sanitize_news_summary(summary, source);
+        assert!(!clean.contains("lowest since"), "{clean}");
     }
 
     #[test]
