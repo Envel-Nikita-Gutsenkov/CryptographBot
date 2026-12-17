@@ -526,6 +526,14 @@ pub fn alarmist_security_framing(output: &str) -> Vec<String> {
     found
 }
 
+/// A previously delivered analysis that should not be fed back into future
+/// prompts: it either asserts an unverifiable historical price record or uses
+/// alarmist security framing that only a fresh incident could justify.
+fn previous_analysis_is_poisoned(previous: &str) -> bool {
+    !crate::crypto::ai::pipeline::historical_superlative_claims(previous).is_empty()
+        || !alarmist_security_framing(previous).is_empty()
+}
+
 /// Deterministic security-incident detection over cached news summaries.
 ///
 /// The watcher severity is decided by a free-tier LLM, and on 2026-10-30 that
@@ -1153,7 +1161,17 @@ async fn check_user(
         snapshot.push_str(&background_parts.join("\n\n"));
     }
 
-    let previous_analysis = store.read(user_id, |p| p.settings.ai_last_watcher_analysis.clone());
+    let mut previous_analysis =
+        store.read(user_id, |p| p.settings.ai_last_watcher_analysis.clone());
+    if let Some(prev) = previous_analysis.as_deref() {
+        if previous_analysis_is_poisoned(prev) {
+            warn!("Watcher: discarding poisoned previous analysis for user {user_id}");
+            previous_analysis = None;
+            store.write(user_id, |p| {
+                p.settings.ai_last_watcher_analysis = None;
+            });
+        }
+    }
 
     // User context: memos (e.g. "I use a Ledger Nano S Plus bought from X") and
     // active goals, so the watcher can personalize alerts and security threats.
@@ -2168,6 +2186,16 @@ mod tests {
         let out = "SOL dropped 6% in 24h to $55.50, 7d -9%. Might be a calm spot to add a little if you like the risk.";
         assert!(alarmist_security_framing(out).is_empty());
         assert!(crate::crypto::ai::pipeline::historical_superlative_claims(out).is_empty());
+        assert!(!previous_analysis_is_poisoned(out));
+    }
+
+    #[test]
+    fn poisoned_previous_analysis_is_rejected() {
+        let poisoned = "SOL is at **$55.50** (lowest since Nov 2023) with **$50 support cracking**, \
+                        and **$6M+ stolen in Solana hacks**. If you hold SOL, check your wallet NOW—hacks are accelerating.";
+        assert!(previous_analysis_is_poisoned(poisoned));
+        // Even the alarmist text alone is enough to discard the cached advice.
+        assert!(previous_analysis_is_poisoned("Check your wallet NOW and act fast."));
     }
 
     fn portfolio_with(symbols: &[&str]) -> crate::models::Portfolio {
