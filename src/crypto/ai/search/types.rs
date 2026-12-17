@@ -18,6 +18,9 @@ pub struct SearchResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchProvider {
+    Brave,
+    DuckDuckGo,
+    Bing,
     Tavily,
     Exa,
     Local,
@@ -25,6 +28,9 @@ pub enum SearchProvider {
 
 #[derive(Debug, Clone)]
 pub struct SearchBudget {
+    pub brave_used: Arc<AtomicU8>,
+    pub duckduckgo_used: Arc<AtomicU8>,
+    pub bing_used: Arc<AtomicU8>,
     pub tavily_used: Arc<AtomicU8>,
     pub exa_used: Arc<AtomicU8>,
     pub local_used: Arc<AtomicU8>,
@@ -33,6 +39,9 @@ pub struct SearchBudget {
 impl SearchBudget {
     pub fn new() -> Self {
         Self {
+            brave_used: Arc::new(AtomicU8::new(0)),
+            duckduckgo_used: Arc::new(AtomicU8::new(0)),
+            bing_used: Arc::new(AtomicU8::new(0)),
             tavily_used: Arc::new(AtomicU8::new(0)),
             exa_used: Arc::new(AtomicU8::new(0)),
             local_used: Arc::new(AtomicU8::new(0)),

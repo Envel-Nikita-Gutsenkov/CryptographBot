@@ -10,7 +10,13 @@ use teloxide::{prelude::*, types::ChatId};
 use tokio::time::{interval, Duration};
 use tracing::{debug, error, warn};
 
-use crate::{alerts::rules, config::Config, crypto::CryptoClient, db::Store, format::fmt_price};
+use crate::{
+    alerts::rules,
+    config::Config,
+    crypto::CryptoClient,
+    db::Store,
+    format::{fmt_pct_signed, fmt_price},
+};
 
 pub async fn run(bot: Bot, store: Arc<Store>, cmc: Arc<CryptoClient>, config: Arc<Config>) {
     let tick = Duration::from_secs(config.alert_interval_secs);
@@ -162,59 +168,78 @@ async fn process_user(
         let (portfolio_context, memory_context) = build_user_context(store, user_id);
 
         // `portfolio_context` lists the user's holdings and average entry
-        // prices, but NOT their current market prices. The model used to
-        // fill that gap by inventing prices for every coin except the one
-        // that triggered the alert (e.g. reporting LINK at $9.5 while it
-        // actually trades at ~$8.93). Feed it real, live quotes for all of
-        // the user's holdings plus the triggered symbols so it reasons over
-        // actual prices instead of hallucinating them.
+        // prices, but NOT their current market prices. Feeding the model a raw
+        // list of live prices let it invert comparisons (claiming BTC was the
+        // only coin below average while ETH/SOL/LINK were also below). Compute
+        // the comparison itself in code: a deterministic ABOVE/BELOW/AT table
+        // that the model is required to copy verbatim.
+        let trigger_syms: std::collections::HashSet<String> = triggered
+            .iter()
+            .map(|(rule, _)| rule.symbol.to_uppercase())
+            .collect();
         let mut price_symbols: Vec<String> = store.read(user_id, |p| {
-            p.holdings.iter().map(|h| h.symbol.clone()).collect()
+            p.holdings.iter().map(|h| h.symbol.to_uppercase()).collect()
         });
         for (rule, _) in &triggered {
-            price_symbols.push(rule.symbol.clone());
+            price_symbols.push(rule.symbol.to_uppercase());
         }
         price_symbols.sort();
         price_symbols.dedup();
-        let price_refs: Vec<&str> = price_symbols.iter().map(|s| s.as_str()).collect();
-        let mut price_context = String::from("(no live prices available)");
-        if !price_refs.is_empty() {
+
+        // Start from the quotes we already fetched (the rules' symbols), then
+        // refresh with a fetch that also covers portfolio holdings. If that
+        // second call fails we still have the trigger symbols.
+        let mut live_prices: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for q in &quotes {
+            live_prices.insert(q.symbol.to_uppercase(), q.price_usd);
+        }
+        if !price_symbols.is_empty() {
+            let price_refs: Vec<&str> = price_symbols.iter().map(|s| s.as_str()).collect();
             if let Ok(live) = cmc.get_quotes(&price_refs).await {
-                let present: std::collections::HashSet<String> =
-                    live.iter().map(|q| q.symbol.to_uppercase()).collect();
-                let mut priced: Vec<String> = live
-                    .iter()
-                    .map(|q| format!("• {}: ${}", q.symbol, fmt_price(q.price_usd)))
-                    .collect();
-                // Flag symbols we asked for but did not get, so the model
-                // knows the price was genuinely not retrieved and does not
-                // fall back to a remembered (wrong) number.
-                for sym in &price_symbols {
-                    if !present.contains(&sym.to_uppercase()) {
-                        priced.push(format!("• {}: price unavailable", sym));
-                    }
-                }
-                if !priced.is_empty() {
-                    price_context = priced.join("\n");
+                for q in live {
+                    live_prices.insert(q.symbol.to_uppercase(), q.price_usd);
                 }
             }
         }
+        let rows: Vec<PositionRow> = store.read(user_id, |p| {
+            let holdings = p.holdings_by_symbol();
+            price_symbols
+                .iter()
+                .map(|sym| PositionRow {
+                    symbol: sym.clone(),
+                    amount: holdings.get(sym).copied(),
+                    avg_entry: p.avg_buy_price(sym),
+                    live_price: live_prices.get(sym).copied(),
+                    triggered: trigger_syms.contains(sym),
+                })
+                .collect()
+        });
+        let price_context = if rows.is_empty() {
+            "(no live prices available)".to_string()
+        } else {
+            format_position_table(&rows)
+        };
 
         let prompt = format!(
             "Current UTC date: {}\nDo not describe past events as upcoming.\n\n\
              The following crypto price alerts just triggered for the user:\n\n{}\n\n\
              The user's current portfolio:\n{}\n\n\
-             Current live market prices (use ONLY these numbers; never invent or recall prices from memory):\n{}\n\n\
+             Position vs live price table — deterministic ground truth computed by code from the user's average entry and live quotes (use ONLY these numbers; never invent or recall prices from memory):\n{}\n\n\
              The user's standing instructions and active goals:\n{}\n\n\
              Give VERY short, ACTIONABLE advice (max 3-4 sentences, plain text, no markdown, no asterisks):\n\
              1. What does this mean for the user's positions right now?\n\
              2. A concrete recommendation: BUY / HOLD / WAIT / TAKE PROFIT — and at what specific price level.\n\
-             3. Tie it to the user's average entry prices and goals. If the current price is still far above \
-             their average entry, say explicitly that this is NOT yet a buy signal for them.\n\
-             4. If no action is needed, say \"No action needed\" explicitly and explain why.\n\
+             3. The POSITION table above is ground truth computed by code: copy its ABOVE / BELOW / AT labels and percentages EXACTLY. Never recalculate them differently and never invert above into below. A coin marked ABOVE is above the user's average entry; marked BELOW is below it.\n\
+             4. Tie the advice to those exact labels and the user's goals. Never claim an asset is the only one below average when the table shows other assets BELOW. Do not say a goal for all assets dropped sharply is met unless every asset meets it.\n\
+             5. If the table marks an asset BELOW average entry, never say it is still above or still ~15% above the average. If you recommend WAIT, give the lower price to act at and do not also tell the user to BUY now at the current price.\n\
+             6. If no action is needed, say \"No action needed\" explicitly and explain why using the exact label.\n\
              Never answer with only a market description — always end with a concrete recommendation.",
             chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
-            prompt_context, portfolio_context, price_context, memory_context
+            prompt_context,
+            portfolio_context,
+            price_context,
+            memory_context
         );
         // `sqlite` is optional in some deployments; never panic on a missing
         // store — just skip the AI narration layer.
@@ -468,4 +493,136 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// One row of the deterministic position-vs-live-price table fed to the alert
+/// advice prompt.
+#[derive(Debug, Clone)]
+pub(crate) struct PositionRow {
+    pub symbol: String,
+    pub amount: Option<f64>,
+    pub avg_entry: Option<f64>,
+    pub live_price: Option<f64>,
+    pub triggered: bool,
+}
+
+/// Render the position-vs-live-price table. Every comparison (ABOVE / BELOW /
+/// AT, diff and percentage) is computed here, deterministically, so the model
+/// cannot invert it or recompute it wrong.
+pub(crate) fn format_position_table(rows: &[PositionRow]) -> String {
+    let mut out = String::from(
+        "POSITION VS LIVE PRICE (deterministic ground truth computed by code — copy the ABOVE/BELOW/AT labels and percentages EXACTLY; NEVER recalculate differently or invert them):",
+    );
+    for row in rows {
+        let sym = &row.symbol;
+        let triggered = if row.triggered {
+            " [TRIGGERED ALERT]"
+        } else {
+            ""
+        };
+        let live_valid = row
+            .live_price
+            .map(|l| l.is_finite() && l > 0.0)
+            .unwrap_or(false);
+        let avg_valid = row
+            .avg_entry
+            .map(|a| a.is_finite() && a > 0.0)
+            .unwrap_or(false);
+        let live_txt = match row.live_price {
+            Some(p) if p.is_finite() && p > 0.0 => fmt_price(p),
+            _ => "unavailable".to_string(),
+        };
+        let avg_txt = match row.avg_entry {
+            Some(a) if a.is_finite() && a > 0.0 => fmt_price(a),
+            _ => "unavailable".to_string(),
+        };
+        let amt_txt = match row.amount {
+            Some(a) if a.is_finite() => format!("{a:.6} {sym}"),
+            _ => "not held".to_string(),
+        };
+
+        let line = if live_valid && avg_valid {
+            let live = row.live_price.unwrap();
+            let avg = row.avg_entry.unwrap();
+            let diff = live - avg;
+            let pct = diff / avg * 100.0;
+            let sign = if diff < 0.0 { "-" } else { "+" };
+            let diff_txt = format!("{sign}${}", crate::format::format_thousands(diff.abs(), 2));
+            let label = if pct.abs() < 0.05 {
+                "AT average entry (0.0%)".to_string()
+            } else if pct > 0.0 {
+                format!("ABOVE average entry by {:.1}%", pct)
+            } else {
+                format!("BELOW average entry by {:.1}%", pct.abs())
+            };
+            format!(
+                "\u{2022} {sym}: {amt_txt} | avg entry {avg_txt} | live {live_txt} | diff {diff_txt} ({}) -> {label}{triggered}",
+                fmt_pct_signed(pct, 1)
+            )
+        } else if row.amount.is_none() && !avg_valid {
+            format!(
+                "\u{2022} {sym}: {amt_txt} | avg entry {avg_txt} | live {live_txt} -> NOT IN PORTFOLIO (no average entry){triggered}"
+            )
+        } else if !avg_valid {
+            format!(
+                "\u{2022} {sym}: {amt_txt} | avg entry {avg_txt} | live {live_txt} -> CANNOT COMPARE (average entry unavailable){triggered}"
+            )
+        } else {
+            format!(
+                "\u{2022} {sym}: {amt_txt} | avg entry {avg_txt} | live {live_txt} -> CANNOT COMPARE (live price unavailable){triggered}"
+            )
+        };
+        out.push('\n');
+        out.push_str(&line);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(
+        sym: &str,
+        amount: Option<f64>,
+        avg: Option<f64>,
+        live: Option<f64>,
+        triggered: bool,
+    ) -> PositionRow {
+        PositionRow {
+            symbol: sym.to_string(),
+            amount,
+            avg_entry: avg,
+            live_price: live,
+            triggered,
+        }
+    }
+
+    #[test]
+    fn position_table_labels_above_below_and_at() {
+        let rows = vec![
+            row("BTC", Some(0.021), Some(47_156.58), Some(42_637.99), true),
+            row("ETH", Some(2.23), Some(1_605.98), Some(1_309.76), false),
+            row("SOL", Some(23.45), Some(53.92), Some(53.93), false),
+        ];
+        let table = format_position_table(&rows);
+        assert!(table.contains("POSITION VS LIVE PRICE"));
+        assert!(table.contains("• BTC: 0.021000 BTC | avg entry $47,156.58 | live $42,637.99 | diff -$4,518.59 (-9.6%) -> BELOW average entry by 9.6% [TRIGGERED ALERT]"));
+        assert!(table.contains("• ETH: 2.230000 ETH | avg entry $1,605.98 | live $1,309.76 | diff -$296.22 (-18.4%) -> BELOW average entry by 18.4%"));
+        assert!(table.contains("• SOL: 23.450000 SOL"));
+        assert!(table.contains("-> AT average entry (0.0%)"));
+    }
+
+    #[test]
+    fn position_table_marks_unknown_and_not_in_portfolio() {
+        let rows = vec![
+            row("LINK", Some(85.18), Some(6.74), None, false),
+            row("ADA", None, None, Some(0.5), false),
+            row("DOGE", Some(100.0), None, Some(0.12), false),
+        ];
+        let table = format_position_table(&rows);
+        assert!(table.contains("• LINK: 85.180000 LINK | avg entry $6.7400 | live unavailable -> CANNOT COMPARE (live price unavailable)"));
+        assert!(table.contains("• ADA: not held | avg entry unavailable | live $0.500000 -> NOT IN PORTFOLIO (no average entry)"));
+        assert!(table.contains("• DOGE: 100.000000 DOGE | avg entry unavailable | live $0.120000 -> CANNOT COMPARE (average entry unavailable)"));
+    }
 }

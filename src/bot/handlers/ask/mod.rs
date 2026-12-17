@@ -7,6 +7,7 @@
 //! * `search.rs` — web-search planner / dispatch / summarize helpers
 //! * `reflect.rs` — agentic reflection (one targeted refinement pass)
 
+mod agent;
 mod market;
 mod news;
 mod pipeline;
@@ -404,17 +405,24 @@ mod tests {
     #[test]
     fn thread_context_limit_is_configurable_for_large_context_models() {
         // 1 000 chars: over the 500-char pool cap, under the 1 500-char CC cap.
-        let history = vec![(
-            "q".to_string(),
-            "x".repeat(1_000),
-        )];
+        let history = vec![("q".to_string(), "x".repeat(1_000))];
         let pool = format_thread_context("main", &history);
         assert!(pool.contains("... (truncated)"));
-        assert!(pool.len() < 800, "pool history leaked past 500-char cap: {}", pool.len());
+        assert!(
+            pool.len() < 800,
+            "pool history leaked past 500-char cap: {}",
+            pool.len()
+        );
 
         let cc = format_thread_context_with_limit("main", &history, THREAD_MSG_CHARS_CC);
-        assert!(!cc.contains("... (truncated)"), "cc must keep a 1000-char answer whole");
-        assert!(cc.contains(&"x".repeat(1_000)), "cc history must keep 1000 chars");
+        assert!(
+            !cc.contains("... (truncated)"),
+            "cc must keep a 1000-char answer whole"
+        );
+        assert!(
+            cc.contains(&"x".repeat(1_000)),
+            "cc history must keep 1000 chars"
+        );
         assert!(cc.len() > 1_000 && cc.len() < 1_200);
     }
 

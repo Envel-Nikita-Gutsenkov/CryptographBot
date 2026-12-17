@@ -12,6 +12,9 @@ impl BudgetManager {
 
     pub fn try_consume(&self, provider: SearchProvider, limit: u8) -> bool {
         let counter = match provider {
+            SearchProvider::Brave => &self.budget.brave_used,
+            SearchProvider::DuckDuckGo => &self.budget.duckduckgo_used,
+            SearchProvider::Bing => &self.budget.bing_used,
             SearchProvider::Tavily => &self.budget.tavily_used,
             SearchProvider::Exa => &self.budget.exa_used,
             SearchProvider::Local => &self.budget.local_used,
@@ -34,6 +37,9 @@ impl BudgetManager {
     #[allow(dead_code)]
     pub fn remaining(&self, provider: SearchProvider, limit: u8) -> u8 {
         let counter = match provider {
+            SearchProvider::Brave => &self.budget.brave_used,
+            SearchProvider::DuckDuckGo => &self.budget.duckduckgo_used,
+            SearchProvider::Bing => &self.budget.bing_used,
             SearchProvider::Tavily => &self.budget.tavily_used,
             SearchProvider::Exa => &self.budget.exa_used,
             SearchProvider::Local => &self.budget.local_used,

@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    format_thread_context, format_thread_context_with_limit, THREAD_MSG_CHARS_CC,
+    format_thread_context, format_thread_context_with_limit,
     market::build_market_data,
     news::build_news_context,
     reflect::{needs_reflection, reflect_and_refine},
@@ -30,6 +30,7 @@ use super::{
         fallback_search_queries, fetch_and_summarize, is_echo_query, is_local_only_question,
         is_low_value_query, plan_web_search, PlanDecision,
     },
+    THREAD_MSG_CHARS_CC,
 };
 
 /// Absolute budget (measured from the very start of `execute_ask_pipeline`) for
@@ -316,23 +317,83 @@ pub async fn execute_ask_pipeline(
     });
     let preferred_lang = store.read(user_id, |p| p.settings.preferred_language.clone());
 
-    // Cheap planner model decides IF a web search is needed and WHAT to
-    // search. Only then do we pay for the real search and pass the results to
-    // the big model — and only if something was actually found.
+    // Active dialogue thread: name + a bounded window of recent exchanges.
+    // This is the "economical memory zone" — coherent without the whole blob.
+    // Loaded before the research stage because the agent base prompt needs it.
+    let (thread_name, thread_history) = sqlite
+        .load_thread_context(user_id, crate::db::threads::THREAD_PROMPT_EXCHANGES)
+        .await
+        .unwrap_or_else(|_| {
+            (
+                crate::db::threads::DEFAULT_THREAD_NAME.to_string(),
+                Vec::new(),
+            )
+        });
+    let ask_history_str = format_thread_context(&thread_name, &thread_history);
+    let cc_history_str =
+        format_thread_context_with_limit(&thread_name, &thread_history, THREAD_MSG_CHARS_CC);
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .use_rustls_tls()
         .build()?;
     let mut web_search_context = String::new();
-    // Prod /ask keeps the full provider chain (Tavily -> Exa -> Local); set
-    // CRYPTOGRAPH_LOCAL_SEARCH=1 to force local-only (used for tests).
+    // Prod /ask keeps the full provider chain (Brave/DuckDuckGo/Bing -> Local);
+    // set CRYPTOGRAPH_LOCAL_SEARCH=1 to force local-only (used for tests).
     let local_only = std::env::var("CRYPTOGRAPH_LOCAL_SEARCH").unwrap_or_default() == "1";
-    // Scenario runs are deterministic: skip the web-search planner and live
-    // search dispatch entirely (the scenario JSON already carries news/intel).
-    if crate::crypto::ai::scenario::active_scenario().is_none() {
-        // Portfolio/decision questions are answered from local data; a web
-        // search would return SEO noise and burn a planner call.
-        let local_only_question = is_local_only_question(&question_lower);
+    // Portfolio/decision questions are answered from local data; a web
+    // search would return SEO noise and burn a planner call.
+    let local_only_question = is_local_only_question(&question_lower);
+    // Scenario runs are deterministic: skip all live research entirely (the
+    // scenario JSON already carries news/intel).
+    let scenario_active = crate::crypto::ai::scenario::active_scenario().is_some();
+
+    // Agentic research: the MAIN model (CommandCode) itself decides whether
+    // live data is needed and drives SEARCH / OPEN / QUOTES tools across
+    // several rounds with thinking between them. Only attempted for normal
+    // questions when CommandCode is configured and there is enough budget.
+    let agent_attempted = !scenario_active
+        && !local_only
+        && !local_only_question
+        && crate::crypto::ai::commandcode::is_configured()
+        && remaining() >= std::time::Duration::from_secs(25);
+    let mut agent_outcome = None;
+    if agent_attempted {
+        // Base context only: web findings arrive as tool observations in the
+        // transcript, so the prompt leaves room for the tool instructions and
+        // transcript.
+        let agent_base_prompt = build_ask_prompt_with_budget(
+            &question,
+            &portfolio_context,
+            &market_data,
+            &market_intel_context,
+            &news_context,
+            &calendar_context,
+            "",
+            &current_date,
+            reply_context.as_deref(),
+            (!cc_history_str.is_empty()).then_some(cc_history_str.as_str()),
+            &memory_context,
+            &preferred_lang,
+            ASK_CC_PROMPT_CHAR_BUDGET.saturating_sub(15_000),
+        );
+        if let Some(tx) = progress_tx.as_ref() {
+            let _ = tx.send("\u{1f916} Agent research: deciding what to look up…".to_string());
+        }
+        agent_outcome = super::agent::run_agent_research(
+            &client,
+            &cmc,
+            question,
+            &agent_base_prompt,
+            local_only,
+            progress_tx.as_ref(),
+            &remaining,
+        )
+        .await;
+    }
+
+    // Legacy cheap planner + summarizer flow: only when the agent did not run.
+    if !scenario_active && !agent_attempted {
         let search_queries: Vec<String> = if local_only_question {
             Vec::new()
         } else {
@@ -413,30 +474,16 @@ pub async fn execute_ask_pipeline(
         }
     }
 
-    // Active dialogue thread: name + a bounded window of recent exchanges.
-    // This is the "economical memory zone" — coherent without the whole blob.
-    let (thread_name, thread_history) = sqlite
-        .load_thread_context(user_id, crate::db::threads::THREAD_PROMPT_EXCHANGES)
-        .await
-        .unwrap_or_else(|_| {
-            (
-                crate::db::threads::DEFAULT_THREAD_NAME.to_string(),
-                Vec::new(),
-            )
-        });
-    let ask_history_str = format_thread_context(&thread_name, &thread_history);
-    let cc_history_str =
-        format_thread_context_with_limit(&thread_name, &thread_history, THREAD_MSG_CHARS_CC);
-
     tracing::info!(
-        "Ask prompt raw sizes: market={} intel={} news={} calendar={} web={} history_pool={} history_cc={}",
+        "Ask prompt raw sizes: market={} intel={} news={} calendar={} web={} history_pool={} history_cc={} agent_attempted={}",
         market_data.len(),
         market_intel_context.len(),
         news_context.len(),
         calendar_context.len(),
         web_search_context.len(),
         ask_history_str.len(),
-        cc_history_str.len()
+        cc_history_str.len(),
+        agent_attempted
     );
 
     // Two prompts: a large-context one for Command Code DeepSeek Flash (keeps
@@ -486,7 +533,15 @@ pub async fn execute_ask_pipeline(
         let _ = tx.send("🧠 AI is analyzing the market data...".to_string());
     }
 
-    let mut final_answer = if remaining() < std::time::Duration::from_secs(10) {
+    let mut final_answer = if let Some(outcome) = agent_outcome {
+        // The agent already searched, read pages, and checked live quotes
+        // across tool rounds; its answer is the final one.
+        Ok(format!(
+            "{}\n\n_Gen: {} (CommandCode)_",
+            outcome.answer.trim(),
+            outcome.model
+        ))
+    } else if remaining() < std::time::Duration::from_secs(10) {
         // Context gathering alone ate the AI budget — go straight to the local
         // answer instead of starting a call that cannot finish.
         Err(anyhow::anyhow!(
@@ -494,71 +549,87 @@ pub async fn execute_ask_pipeline(
         ))
     } else {
         let ai_budget = budget_slice(remaining(), ASK_FIRST_CALL_SECS);
-        let cc_budget = std::cmp::min(ai_budget, std::time::Duration::from_secs(ASK_CC_FIRST_SECS));
-        let ai_started = std::time::Instant::now();
-
-        // High-priority path: Command Code DeepSeek Flash handles direct /ask.
-        // On any failure (no key, budget, timeout, bad answer) fall back to the
-        // historical free/paid pool within the remaining time slice.
-        let cc_result = if crate::crypto::ai::commandcode::is_configured() {
-            Some(
-                match tokio::time::timeout(
-                    cc_budget,
-                    crate::crypto::ai::commandcode::complete(
-                        crate::crypto::ai::commandcode::Purpose::Ask,
-                        &cc_prompt,
-                        None,
-                    ),
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(anyhow::anyhow!(
-                        "CommandCode timed out after {}s",
-                        cc_budget.as_secs()
-                    )),
-                },
+        if agent_attempted {
+            // The agent already spent its CommandCode calls this turn (and
+            // returned no answer), so don't spend another one — answer with
+            // the historical pool using the remaining budget.
+            pool_answer(
+                &client,
+                &config,
+                &pool_prompt,
+                preferred_model.as_deref(),
+                sqlite.clone(),
+                ai_budget,
             )
+            .await
         } else {
-            None
-        };
+            let cc_budget =
+                std::cmp::min(ai_budget, std::time::Duration::from_secs(ASK_CC_FIRST_SECS));
+            let ai_started = std::time::Instant::now();
 
-        let pool_budget = ai_budget.saturating_sub(ai_started.elapsed());
-        match cc_result {
-            Some(Ok(comp)) if !comp.text.trim().is_empty() => {
-                tracing::info!(
-                    "Ask: CommandCode answered via {} ({} tokens, {} cached)",
-                    comp.model,
-                    comp.tokens,
-                    comp.cached_tokens
-                );
-                Ok(format!(
-                    "{}\n\n_Gen: {} (CommandCode)_",
-                    comp.text.trim(),
-                    comp.model
-                ))
-            }
-            other => {
-                if let Some(Err(e)) = &other {
-                    tracing::warn!(
-                        "Ask: CommandCode attempt failed ({}); falling back to pool",
-                        crate::format::redact_secrets(&e.to_string())
-                    );
-                }
-                if pool_budget < std::time::Duration::from_secs(10) {
-                    Err(anyhow::anyhow!(
-                        "Ask: CommandCode failed and no time left for the AI pool"
-                    ))
-                } else {
-                    pool_answer(
-                        &client,
-                        &config,
-                        &pool_prompt,
-                        preferred_model.as_deref(),
-                        sqlite.clone(),
-                        pool_budget,
+            // High-priority path: Command Code DeepSeek Flash handles direct /ask.
+            // On any failure (no key, budget, timeout, bad answer) fall back to the
+            // historical free/paid pool within the remaining time slice.
+            let cc_result = if crate::crypto::ai::commandcode::is_configured() {
+                Some(
+                    match tokio::time::timeout(
+                        cc_budget,
+                        crate::crypto::ai::commandcode::complete(
+                            crate::crypto::ai::commandcode::Purpose::Ask,
+                            &cc_prompt,
+                            None,
+                        ),
                     )
                     .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow::anyhow!(
+                            "CommandCode timed out after {}s",
+                            cc_budget.as_secs()
+                        )),
+                    },
+                )
+            } else {
+                None
+            };
+
+            let pool_budget = ai_budget.saturating_sub(ai_started.elapsed());
+            match cc_result {
+                Some(Ok(comp)) if !comp.text.trim().is_empty() => {
+                    tracing::info!(
+                        "Ask: CommandCode answered via {} ({} tokens, {} cached)",
+                        comp.model,
+                        comp.tokens,
+                        comp.cached_tokens
+                    );
+                    Ok(format!(
+                        "{}\n\n_Gen: {} (CommandCode)_",
+                        comp.text.trim(),
+                        comp.model
+                    ))
+                }
+                other => {
+                    if let Some(Err(e)) = &other {
+                        tracing::warn!(
+                            "Ask: CommandCode attempt failed ({}); falling back to pool",
+                            crate::format::redact_secrets(&e.to_string())
+                        );
+                    }
+                    if pool_budget < std::time::Duration::from_secs(10) {
+                        Err(anyhow::anyhow!(
+                            "Ask: CommandCode failed and no time left for the AI pool"
+                        ))
+                    } else {
+                        pool_answer(
+                            &client,
+                            &config,
+                            &pool_prompt,
+                            preferred_model.as_deref(),
+                            sqlite.clone(),
+                            pool_budget,
+                        )
+                        .await
+                    }
                 }
             }
         }
@@ -570,7 +641,8 @@ pub async fn execute_ask_pipeline(
     // regenerate the answer with the new facts. Bounded to one iteration, and
     // bounded by the SAME absolute deadline as the first call — it must never
     // push the request past the reserve the local answer needs.
-    if crate::crypto::ai::scenario::active_scenario().is_none()
+    if !scenario_active
+        && !agent_attempted
         && std::env::var("CRYPTOGRAPH_NO_REFLECT").unwrap_or_default() != "1"
         && needs_reflection(&question_lower)
         && remaining() >= std::time::Duration::from_secs(ASK_MIN_REFLECT_SECS)
