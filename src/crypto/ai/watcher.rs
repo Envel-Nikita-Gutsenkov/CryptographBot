@@ -492,6 +492,40 @@ pub fn ungrounded_security_claims(output: &str, source: &str) -> Vec<String> {
     found
 }
 
+/// Alarmist security phrasing that is only acceptable when a fresh incident
+/// really exists. Stale background-summary hacks must never produce an
+/// imperative "check your wallet NOW" style alert.
+const ALARMIST_SECURITY_PHRASES: &[&str] = &[
+    "security alert",
+    "check your wallet",
+    "check your wallets",
+    "act fast",
+    "act now",
+    "act immediately",
+    "move your funds",
+    "move your crypto",
+    "withdraw your funds",
+    "withdraw your crypto",
+    "hacks are accelerating",
+    "hackers are accelerating",
+    "accelerating hacks",
+    "security emergency",
+    "urgent security",
+];
+
+/// Alarmist security phrases present in `output` (case-insensitive).
+pub fn alarmist_security_framing(output: &str) -> Vec<String> {
+    let out = output.to_lowercase();
+    let mut found: Vec<String> = ALARMIST_SECURITY_PHRASES
+        .iter()
+        .filter(|p| out.contains(**p))
+        .map(|p| (*p).to_string())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Deterministic security-incident detection over cached news summaries.
 ///
 /// The watcher severity is decided by a free-tier LLM, and on 2026-10-30 that
@@ -1055,7 +1089,8 @@ async fn check_user(
         return Ok(());
     }
 
-    let mut snapshots = Vec::new();
+    let mut live_parts = Vec::new();
+    let mut background_parts = Vec::new();
     for q in &quotes {
         // 7d min/max: prefer the local OHLCV table (populated by the
         // price-prefetch worker every 10 min for all active symbols) and only
@@ -1078,22 +1113,45 @@ async fn check_user(
             }
         };
 
-        let mut hist_str = format!(" | 7d_min:${:.2} | 7d_max:${:.2}", min_7d, max_7d);
-        if let Ok(Some(sum)) = sqlite.get_news_summary(&q.symbol).await {
-            hist_str.push_str(&format!("\nNews Summary:\n{}", sum));
-        }
-
-        snapshots.push(format!(
-            "{}: ${:.2} | 1h:{:.1}% | 24h:{:.2}% | 7d:{:.2}%{}",
+        live_parts.push(format!(
+            "{}: ${:.2} | 1h:{:.1}% | 24h:{:.2}% | 7d:{:.2}% | 7d_min:${:.2} | 7d_max:${:.2}",
             q.symbol,
             q.price_usd,
             q.change_1h.unwrap_or(0.0),
             q.change_24h.unwrap_or(0.0),
             q.change_7d.unwrap_or(0.0),
-            hist_str
+            min_7d,
+            max_7d
         ));
+
+        if let Ok(Some(sum)) = sqlite.get_news_summary(&q.symbol).await {
+            let sum = crate::crypto::ai::pipeline::sanitize_news_summary(&sum, "");
+            if !sum.trim().is_empty() {
+                background_parts.push(format!(
+                    "{} NEWS SUMMARY (cached background, may be stale):\n{}",
+                    q.symbol, sum
+                ));
+            }
+        }
     }
-    let snapshot = format!("{}{}", global_ctx, snapshots.join("\n\n"));
+    let fresh_security_section = if fresh_security {
+        format!(
+            "FRESH SECURITY INCIDENTS (last 24h):\n{}\n\n",
+            security_text.as_deref().unwrap_or("")
+        )
+    } else {
+        "FRESH SECURITY INCIDENTS (last 24h):\nNONE\n\n".to_string()
+    };
+    let mut snapshot = format!(
+        "{}{}LIVE MARKET DATA (authoritative):\n{}\n\n",
+        global_ctx,
+        fresh_security_section,
+        live_parts.join("\n\n")
+    );
+    if !background_parts.is_empty() {
+        snapshot.push_str("BACKGROUND NEWS SUMMARY (cached, possibly stale; not live data):\n");
+        snapshot.push_str(&background_parts.join("\n\n"));
+    }
 
     let previous_analysis = store.read(user_id, |p| p.settings.ai_last_watcher_analysis.clone());
 
@@ -1135,10 +1193,23 @@ async fn check_user(
     // (falling back to the real deterministic incident text if one exists).
     if result.severity != WatcherSeverity::None {
         let out = format!("{} {}", result.headline, result.detail);
-        let fabricated = ungrounded_security_claims(&out, &snapshot);
-        if !fabricated.is_empty() {
+        // Security claims are grounded ONLY in the fresh incident text, never in
+        // stale cached summaries. Background hacks must not trigger an alert.
+        let security_source = if fresh_security {
+            security_text.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        let fabricated_security = ungrounded_security_claims(&out, security_source);
+        let historical = crate::crypto::ai::pipeline::historical_superlative_claims(&out);
+        let alarmist = if fresh_security {
+            Vec::new()
+        } else {
+            alarmist_security_framing(&out)
+        };
+        if !fabricated_security.is_empty() || !historical.is_empty() || !alarmist.is_empty() {
             warn!(
-                "Watcher: dropping ungrounded security claim(s) {fabricated:?} for user {user_id}"
+                "Watcher: dropping ungrounded output for user {user_id}: security={fabricated_security:?} historical={historical:?} alarmist={alarmist:?}"
             );
             if !fresh_security {
                 return Ok(());
@@ -1151,7 +1222,7 @@ async fn check_user(
 
     // A fresh security incident is at least `important` and ignores the global
     // 12h/48h market cooldowns; deduplication is per topic (7 days) instead.
-    let severity = if fresh_security {
+    let mut severity = if fresh_security {
         match result.severity {
             WatcherSeverity::Critical => WatcherSeverity::Critical,
             _ => WatcherSeverity::Important,
@@ -1159,6 +1230,25 @@ async fn check_user(
     } else {
         result.severity
     };
+
+    // Critical without a fresh security incident requires a genuine extreme
+    // move. A 7-day drop or stale background summary is not enough.
+    if !fresh_security && severity == WatcherSeverity::Critical {
+        let max_24h = quotes
+            .iter()
+            .map(|q| q.change_24h.unwrap_or(0.0).abs())
+            .fold(0.0_f64, f64::max);
+        let max_1h = quotes
+            .iter()
+            .map(|q| q.change_1h.unwrap_or(0.0).abs())
+            .fold(0.0_f64, f64::max);
+        if max_24h < 15.0 && max_1h < 8.0 {
+            warn!(
+                "Watcher: downgrading critical alert for user {user_id} (max 24h {max_24h:.1}%, max 1h {max_1h:.1}%)"
+            );
+            severity = WatcherSeverity::Important;
+        }
+    }
 
     let can_notify = if fresh_security {
         let keys = security_keys.clone().unwrap_or_default();
@@ -2049,6 +2139,35 @@ mod tests {
         let source = "BTC: $75000 | 24h:2.0%";
         let output = "Bitcoin rose 2%, you may want to take some profit";
         assert!(ungrounded_security_claims(output, source).is_empty());
+    }
+
+    #[test]
+    fn stale_sol_security_alert_is_blocked() {
+        // Regression for outbound 140 (2026-12-17): a stale background news
+        // summary turned into "3-year low" + "SECURITY ALERT / check wallet".
+        let out = "SOL just hit a 3-year low—$55.50, -9% in 7 days—SECURITY ALERT\n\
+                   SOL is at $55.50 (lowest since Nov 2023) with $50 support cracking, and $6M+ stolen in Solana hacks. \
+                   If you hold SOL, check your wallet NOW—hacks are accelerating. Act fast if you’re okay with the risk.";
+        // No fresh incident: every security claim is ungrounded.
+        let sec = ungrounded_security_claims(out, "");
+        assert!(sec.contains(&"hack".to_string()), "{sec:?}");
+        assert!(sec.contains(&"stole".to_string()), "{sec:?}");
+        // Historical claim and alarmist framing are caught deterministically.
+        let hist = crate::crypto::ai::pipeline::historical_superlative_claims(out);
+        assert!(hist.contains(&"3-year low".to_string()), "{hist:?}");
+        assert!(hist.contains(&"lowest since".to_string()), "{hist:?}");
+        let alarm = alarmist_security_framing(out);
+        assert!(alarm.contains(&"security alert".to_string()), "{alarm:?}");
+        assert!(alarm.contains(&"check your wallet".to_string()), "{alarm:?}");
+        assert!(alarm.contains(&"act fast".to_string()), "{alarm:?}");
+        assert!(alarm.contains(&"hacks are accelerating".to_string()), "{alarm:?}");
+    }
+
+    #[test]
+    fn normal_market_alert_is_not_alarmist() {
+        let out = "SOL dropped 6% in 24h to $55.50, 7d -9%. Might be a calm spot to add a little if you like the risk.";
+        assert!(alarmist_security_framing(out).is_empty());
+        assert!(crate::crypto::ai::pipeline::historical_superlative_claims(out).is_empty());
     }
 
     fn portfolio_with(symbols: &[&str]) -> crate::models::Portfolio {

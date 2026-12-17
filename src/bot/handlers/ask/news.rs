@@ -66,6 +66,9 @@ pub(crate) async fn build_news_context(
             let mut news_parts = Vec::new();
             for (sym, _) in news_symbols.iter().take(fetch_count) {
                 if let Ok(Some((news, ts))) = sqlite.get_news_summary_with_ts(sym).await {
+                    // Cached summaries may predate the grounding rules: strip
+                    // unsupported historical price records before showing them.
+                    let news = crate::crypto::ai::pipeline::sanitize_news_summary(&news, "");
                     if usable_summary(&news) && SqliteStore::news_summary_is_fresh(&ts, 24) {
                         news_parts.push(format!("Latest verified news summary for {sym}:\n{news}"));
                     }
@@ -78,6 +81,7 @@ pub(crate) async fn build_news_context(
 
         if news_context.trim().is_empty() || wants_news {
             if let Ok(Some((news, ts))) = sqlite.get_news_summary_with_ts("general").await {
+                let news = crate::crypto::ai::pipeline::sanitize_news_summary(&news, "");
                 if usable_summary(&news) && SqliteStore::news_summary_is_fresh(&ts, 24) {
                     news_context =
                         format!("{}\n\nRecent general crypto news:\n{news}", news_context);

@@ -62,25 +62,6 @@ pub async fn run_news_cycle(
             warn!("Failed to store raw news articles for {}: {}", symbol, e);
         }
 
-        // If this batch is byte-identical to the one the stored summary was
-        // built from, re-running the AI would reproduce the same text at full
-        // cost. The RSS sources are market-wide, so that is the common case:
-        // 5 symbols re-summarized the same feed every cycle.
-        let fingerprint = batch_fingerprint(&articles);
-        let previous_fingerprint = sqlite
-            .get_news_batch_fingerprint(symbol)
-            .await
-            .ok()
-            .flatten();
-        if previous_fingerprint.as_deref() == Some(fingerprint.as_str()) {
-            debug!(
-                "News for {} unchanged ({} articles) — keeping the stored summary",
-                symbol,
-                articles.len()
-            );
-            continue;
-        }
-
         let mut news_text = String::new();
         let mut char_count = 0;
         // Cap the batch at ~36k chars (~12k tokens). The old 60k budget pushed
@@ -114,8 +95,43 @@ pub async fn run_news_cycle(
             news_text = format!("{signals}\n\n{news_text}");
         }
 
-        // Get previous summary from DB
+        // Get previous summary from DB (needed before the fingerprint shortcut
+        // so a stored summary with an unsupported historical-record claim is
+        // regenerated rather than cached forever under an unchanged feed).
         let previous_summary_opt = sqlite.get_news_summary(&symbol).await.unwrap_or(None);
+        let stored_summary_is_unsafe = previous_summary_opt
+            .as_deref()
+            .map(|s| {
+                crate::crypto::ai::pipeline::has_ungrounded_historical_claims(s, &news_text)
+            })
+            .unwrap_or(false);
+
+        // If this batch is byte-identical to the one the stored summary was
+        // built from, re-running the AI would reproduce the same text at full
+        // cost. The RSS sources are market-wide, so that is the common case:
+        // 5 symbols re-summarized the same feed every cycle.
+        let fingerprint = batch_fingerprint(&articles);
+        let previous_fingerprint = sqlite
+            .get_news_batch_fingerprint(symbol)
+            .await
+            .ok()
+            .flatten();
+        if previous_fingerprint.as_deref() == Some(fingerprint.as_str())
+            && !stored_summary_is_unsafe
+        {
+            debug!(
+                "News for {} unchanged ({} articles) — keeping the stored summary",
+                symbol,
+                articles.len()
+            );
+            continue;
+        }
+        if stored_summary_is_unsafe {
+            warn!(
+                "Stored news summary for {} contains unsupported historical claim(s); regenerating",
+                symbol
+            );
+        }
 
         // Generate market data. The Fear & Greed value must come from the live
         // index, not a constant: a hardcoded 50 here made every news summary
@@ -150,11 +166,18 @@ pub async fn run_news_cycle(
             Ok(s) => s,
             Err(e) => {
                 error!("Single-pass pipeline failed for {}: {}", symbol, e);
-                // Fallback to previous summary if pipeline totally fails
+                // Fallback to previous summary if pipeline totally fails. Filter
+                // it too so a legacy hallucinated record line is not re-saved.
                 previous_summary_opt
+                    .map(|s| {
+                        crate::crypto::ai::pipeline::sanitize_news_summary(&s, &news_text)
+                    })
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "No recent verified news summary available.".to_string())
             }
         };
+        let verified_summary =
+            crate::crypto::ai::pipeline::sanitize_news_summary(&verified_summary, &news_text);
 
         // 4. Save to DB (current + history). An empty model reply must never
         // replace a real summary; leaving the fingerprint unset makes the next

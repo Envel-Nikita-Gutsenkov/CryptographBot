@@ -121,7 +121,7 @@ fn budget_news_inputs(
     let prev_context = previous_summary
         .map(|s| {
             format!(
-                "PREVIOUS SUMMARY:\n{}\n(Do not contradict this wildly unless new evidence proves otherwise.)\n",
+                "PREVIOUS SUMMARY (may be stale or incorrect; reuse only claims still supported by LATEST NEWS and market status):\n{}\n(Do not contradict this wildly unless new evidence proves otherwise.)\n",
                 crate::format::truncate_chars(s, 1_200)
             )
         })
@@ -149,6 +149,7 @@ pub async fn summarize_news_single_pass(
         .build()?;
     let gemini_key = std::env::var("GEMINI_API_KEY").unwrap_or_default();
 
+    let grounding_source = news_text.to_string();
     let (news_text, market_data, prev_context) =
         budget_news_inputs(news_text, market_data, previous_summary);
 
@@ -160,6 +161,14 @@ pub async fn summarize_news_single_pass(
         If the status gives a Fear & Greed Index value, quote exactly that number and classification — never invent, round or estimate the index from memory.\n\n\
         {prev_context}\n\n\
         Your task is to analyze the following latest news and summarize them into a cohesive, highly professional, and dense market summary. Focus on macro narrative, sentiment, and critical price drivers. Use bullet points. DO NOT output fluff.\n\n\
+        MANDATORY GROUNDING RULES:\n\
+        - Prices, percentage changes and Fear & Greed numbers may ONLY come from the current market status above. Never invent, round or recall them from memory.\n\
+        - NEVER state historical superlatives such as 'lowest since <Month Year>', 'highest since', 'N-year low/high', 'three-year low', 'all-time high/low', 'record low/high' or 'multi-year' unless a LATEST NEWS article explicitly states the exact fact. Do NOT infer a multi-year record from today's price.\n\
+        - Technical support/resistance levels may ONLY appear if a LATEST NEWS article explicitly gives them. Do not invent price levels.\n\
+        - Every dollar amount, percentage, stolen/exploited amount and count must appear in LATEST NEWS. Attribute each figure to its own incident/source; NEVER sum or combine unrelated incidents into one aggregate claim (for example '$X stolen in Solana hacks'). If figures conflict or duplicate, report them per source without aggregating.\n\
+        - Do not say hacks, exploits or outflows are 'accelerating', 'new' or 'ongoing' unless an article explicitly says so, and do not present days-old incidents as breaking news. Keep a separate 'Security incidents' section and date each item.\n\
+        - The PREVIOUS SUMMARY may be stale/incorrect: do not copy unsupported claims from it, especially historical records, price levels or aggregate hack totals.\n\
+        - If a detail is not clearly supported, omit it.\n\n\
         LATEST NEWS:\n\
         {news_text}\n\n\
         Provide the final summary now:"
@@ -209,7 +218,7 @@ pub async fn summarize_news_single_pass(
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                return Ok(cleaned.trim().to_string());
+                return Ok(sanitize_news_summary(cleaned.trim(), &grounding_source));
             }
             Err(e) => {
                 tracing::warn!("Model {} failed for news: {}", map_model, e);
@@ -225,12 +234,168 @@ pub async fn summarize_news_single_pass(
     // provider chain instead of failing the whole news cycle.
     tracing::warn!("All news models failed; trying last-resort chain");
     match super::providers::call_last_resort(&client, &gemini_key, &prompt).await {
-        Ok((_, res)) => Ok(res.trim().to_string()),
+        Ok((_, res)) => Ok(sanitize_news_summary(res.trim(), &grounding_source)),
         Err(e) => {
             tracing::warn!("Last-resort news fallback failed: {e}");
             Err(last_err)
         }
     }
+}
+
+/// Phrase markers that assert a historical price record or multi-year extreme.
+/// The news prompt forbids inventing these unless an article states them, but
+/// models kept turning a current price into "lowest since Nov 2023" (2026-12-17
+/// SOL alert). These are matched against model output as a deterministic guard.
+const HISTORICAL_PRICE_MARKERS: &[&str] = &[
+    "lowest since",
+    "highest since",
+    "lowest close since",
+    "highest close since",
+    "all-time low",
+    "all-time high",
+    "all time low",
+    "all time high",
+    "record low",
+    "record high",
+    "multi-year low",
+    "multi-year high",
+    "multi year low",
+    "multi year high",
+    "lowest in years",
+    "highest in years",
+];
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(word) {
+        let abs = start + pos;
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let after_ok = haystack[abs + word.len()..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + word.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+/// Historical price-record claims present in `text` (case-insensitive).
+///
+/// Works without a regex dependency and intentionally errs on the side of
+/// catching variants such as `3-year low`, `three year high` and `lowest since`.
+pub fn historical_superlative_claims(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut found: Vec<String> = HISTORICAL_PRICE_MARKERS
+        .iter()
+        .filter(|m| lower.contains(**m))
+        .map(|m| (*m).to_string())
+        .collect();
+
+    let low_word = contains_word(&lower, "low")
+        || contains_word(&lower, "lowest")
+        || contains_word(&lower, "lows");
+    let high_word = contains_word(&lower, "high")
+        || contains_word(&lower, "highest")
+        || contains_word(&lower, "highs");
+    let years: &[&str] = &[
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "multi", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "15",
+        "20", "30",
+    ];
+    for year in years {
+        for sep in ["-year", " year", "-yr", " yr"] {
+            let token = format!("{year}{sep}");
+            if lower.contains(&token) {
+                if low_word {
+                    found.push(format!("{token} low"));
+                }
+                if high_word {
+                    found.push(format!("{token} high"));
+                }
+            }
+        }
+    }
+
+    if (contains_word(&lower, "lowest") || contains_word(&lower, "highest"))
+        && lower.contains("since")
+    {
+        found.push(if lower.contains("lowest") {
+            "lowest since".to_string()
+        } else {
+            "highest since".to_string()
+        });
+        if lower.contains("lowest") && lower.contains("highest") {
+            found.push("highest since".to_string());
+        }
+    }
+
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn source_supports_historical_claim(source_lower: &str, claim: &str) -> bool {
+    if source_lower.contains(claim) {
+        return true;
+    }
+    // Article wording may differ slightly ("lowest level since" vs "lowest
+    // since"); require the key pieces of the claim to be present in source.
+    if claim == "lowest since" || claim == "highest since" {
+        let extreme = claim.split(' ').next().unwrap_or("");
+        return source_lower.contains(extreme) && source_lower.contains("since");
+    }
+    if let Some((year_token, dir)) = claim.split_once(' ') {
+        if year_token.ends_with("year") || year_token.ends_with("yr") {
+            return (source_lower.contains(year_token) && contains_word(source_lower, dir))
+                || (source_lower.contains(year_token)
+                    && (source_lower.contains("lowest") || source_lower.contains("highest")));
+        }
+    }
+    false
+}
+
+/// True when `summary` contains a historical price-record claim not supported
+/// by `source` (the article digest the summary was built from).
+pub fn has_ungrounded_historical_claims(summary: &str, source: &str) -> bool {
+    let source_lower = source.to_lowercase();
+    summary.lines().any(|line| {
+        historical_superlative_claims(line)
+            .iter()
+            .any(|claim| !source_supports_historical_claim(&source_lower, claim))
+    })
+}
+
+/// Drop summary lines that assert a historical price record unsupported by the
+/// source articles. When `source` is empty (reading a legacy cached summary on
+/// demand) all such unverifiable claims are removed.
+pub fn sanitize_news_summary(summary: &str, source: &str) -> String {
+    let source_lower = source.to_lowercase();
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    for line in summary.lines() {
+        let unsupported = historical_superlative_claims(line)
+            .iter()
+            .any(|claim| !source_supports_historical_claim(&source_lower, claim));
+        if unsupported {
+            dropped += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            "news summary sanitizer dropped {dropped} unsupported historical price claim line(s)"
+        );
+    }
+    kept.join("\n").trim().to_string()
 }
 
 pub async fn call_with_critic(
@@ -792,6 +957,35 @@ mod tests {
             news.len() > 5_000,
             "news digest must keep most of the budget"
         );
+    }
+
+    #[test]
+    fn sanitizer_drops_fabricated_sol_historical_record() {
+        let source = "1. Solana network activity rose. SOL trades near 55 USD after a 7-day drop.\n";
+        let summary = "- SOL is at $55.50 (lowest since Nov 2023) with $50 support cracking.\n- 24h volume increased.\n- SOL just hit a 3-year low.";
+        assert!(has_ungrounded_historical_claims(summary, source));
+        let clean = sanitize_news_summary(summary, source);
+        assert!(!clean.contains("lowest since"), "{clean}");
+        assert!(!clean.contains("3-year low"), "{clean}");
+        assert!(clean.contains("24h volume increased."), "{clean}");
+    }
+
+    #[test]
+    fn sanitizer_keeps_historical_claim_when_article_states_it() {
+        let source = "1. Analysts note SOL closed at its lowest since Nov 2023.";
+        let summary = "- SOL is at its lowest since Nov 2023.";
+        assert!(!has_ungrounded_historical_claims(summary, source));
+        assert_eq!(sanitize_news_summary(summary, source), summary);
+    }
+
+    #[test]
+    fn historical_claim_detector_catches_variants_but_not_normal_moves() {
+        assert!(historical_superlative_claims("SOL just hit a 3-year low").iter().any(|h| h.contains("3-year")));
+        assert!(historical_superlative_claims("lowest since Nov 2023").contains(&"lowest since".to_string()));
+        assert!(historical_superlative_claims("BTC set an all-time high").contains(&"all-time high".to_string()));
+        assert!(historical_superlative_claims("three year high for ETH").iter().any(|h| h.contains("three year")));
+        assert!(historical_superlative_claims("SOL dropped 9% over 7 days to $55.50").is_empty());
+        assert!(historical_superlative_claims("BTC is up 5% in 24h; support at 70000").is_empty());
     }
 
     #[test]

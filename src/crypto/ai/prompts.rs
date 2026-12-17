@@ -82,7 +82,7 @@ pub fn build_watcher_prompt(
     user_context: Option<&str>,
 ) -> String {
     let context_section = previous_analysis
-        .map(|ctx| format!("\n\nPREVIOUS ANALYSIS CONTEXT:\nThis is the LAST message the user actually received from you (it may be hours or days old):\n\"{ctx}\"\n- Do NOT repeat it unless something materially new happened.\n- BUT a topic the user never received a message about is NEW to them: treat it with full urgency on its first send.\n- Do not say 'still active' or 'as mentioned before' about a topic unless the user was actually notified before.\n- CRITICAL RULE: Do NOT flip your opinion entirely (e.g., from strongly bullish to strongly bearish) within a short timeframe unless the market data clearly shows a massive breaking change."))
+        .map(|ctx| format!("\n\nPREVIOUS ANALYSIS CONTEXT:\nThis is the LAST message the user actually received from you (it may be hours or days old and may contain mistakes):\n\"{ctx}\"\n- Do NOT repeat it unless something materially new happened.\n- BUT a topic the user never received a message about is NEW to them: treat it with full urgency on its first send.\n- Do not say 'still active' or 'as mentioned before' about a topic unless the user was actually notified before.\n- NEVER copy historical price records, security warnings or totals from it unless they are supported by the LIVE MARKET DATA / FRESH SECURITY INCIDENTS below.\n- CRITICAL RULE: Do NOT flip your opinion entirely (e.g., from strongly bullish to strongly bearish) within a short timeframe unless the market data clearly shows a massive breaking change."))
         .unwrap_or_default();
     let user_section = user_context
         .filter(|c| !c.trim().is_empty())
@@ -101,14 +101,15 @@ pub fn build_watcher_prompt(
          - Tone: Use a CASUAL, direct, and conversational tone, like a friend texting them. DO NOT use formal institutional language, jargon (like 'macro headwinds', 'capital rotation', 'institutional deposits'). Keep it simple and human (e.g., 'Bitcoin dropped 5%, you might want to buy the dip').
          - Strategy: Assume a manual long-term spot holding strategy. DO NOT suggest short selling, leverage, or stop losses.
          - Length: Keep it very short. Just tell them what happened and what they can do.
-         - GROUNDING: Use ONLY facts present in the Market Data and News Summary above. NEVER invent or embellish details (device model series, loss amounts, patch dates, technical mechanisms, quotes from officials). If the summary is vague, stay vague. A wrong 'fact' is worse than a vague one.
-         - SECURITY FIRST: A security incident that could affect the user's funds (exchange hack, hardware wallet supply-chain compromise, stablecoin depeg, stolen keys) is ALWAYS at least 'important', and 'critical' if it plausibly touches the user's holdings, exchange or wallet type from User Context - even when prices are completely flat. Notify on the FIRST tick you see it, do not wait.
-         - SPAM PREVENTION: Only notify if there's actually something big happening! If the market is just moving normally (less than 5-10% changes) and there's no major news, ALWAYS return severity 'none'. People hate spam. Be silent unless it's truly important.
-         - Specifics: Mention the exact symbols, current prices, and precise percentage changes.
+         - GROUNDING: The LIVE MARKET DATA / FRESH SECURITY INCIDENTS sections are authoritative; the BACKGROUND NEWS SUMMARY is stale cached context and may be incorrect. Use prices and percentage changes ONLY from LIVE MARKET DATA. You only have 7d_min/7d_max history: NEVER claim a historical record of any kind — no 'lowest/highest since <Month Year>', 'N-year low/high', '3-year low', 'all-time high/low', 'record high/low' or 'multi-year' — even if the News Summary says so. NEVER invent or embellish details (support/resistance levels, loss amounts, hack totals, device models, patch dates, technical mechanisms, quotes from officials). NEVER combine separate incidents into one aggregate claim (e.g. '$X stolen in Solana hacks'). If the summary is vague, stay vague. A wrong 'fact' is worse than a vague one.
+         - SECURITY FIRST: Only a concrete incident in FRESH SECURITY INCIDENTS (last 24h) counts. Such an incident that could affect the user's funds (exchange hack, hardware wallet supply-chain compromise, stablecoin depeg, stolen keys) is ALWAYS at least 'important', and 'critical' if it plausibly touches the user's holdings, exchange or wallet type from User Context - even when prices are flat. Notify on the FIRST tick you see it, do not wait. If FRESH SECURITY INCIDENTS says NONE: do NOT mention hacks, exploits, stolen funds, 'SECURITY ALERT', 'check your wallet', 'move your funds', 'act fast' or hacks 'accelerating'; hacks in the background summary are old news, never call them new/ongoing/accelerating and NEVER set critical because of them.
+         - Previous analysis may be outdated or wrong: never copy claims unsupported by current live/fresh data.
+         - SPAM PREVENTION: Only notify if there's actually something big happening! If the market is just moving normally (less than 5-10% changes) and there's no major fresh news/incident, ALWAYS return severity 'none'. People hate spam. Be silent unless it's truly important.
+         - Specifics: Mention the exact symbols, current prices, and precise percentage changes from LIVE MARKET DATA. If there is a security warning, do not suggest dip-buying; keep it short and practical.
 
          Use:
-         - critical: extreme move (>15% in 24h), flash crash, or a security threat affecting the user's funds
-         - important: notable move (5-15%) or big news
+         - critical: extreme move (>15% in 24h), flash crash, or a FRESH security threat affecting the user's funds
+         - important: notable move (5-15%) or big fresh news
          - none: normal boring market activity (<5% changes), no action needed. DEFAULT to this.",
         date = date_header(current_date)
     )
@@ -951,6 +952,9 @@ mod tests {
         assert!(prompt.contains(user_ctx), "user context missing");
         assert!(prompt.contains("GROUNDING"), "grounding rule missing");
         assert!(prompt.contains("SECURITY FIRST"), "security rule missing");
+        assert!(prompt.contains("FRESH SECURITY INCIDENTS"));
+        assert!(prompt.contains("NEVER claim a historical record"));
+        assert!(prompt.contains("If FRESH SECURITY INCIDENTS says NONE"));
         // Previous analysis must not claim a stale "6 hours ago" framing.
         assert!(!prompt.contains("6 hours ago"));
         assert!(prompt.contains("previous detail"));
@@ -960,6 +964,9 @@ mod tests {
         assert!(!without.contains("USER CONTEXT"));
         let none = build_watcher_prompt(data, None, "2026-10-11", None);
         assert!(!none.contains("USER CONTEXT"));
+        assert!(none.contains("FRESH SECURITY INCIDENTS"));
+        assert!(none.contains("LIVE MARKET DATA"));
+        assert!(none.contains("BACKGROUND NEWS SUMMARY"));
     }
 
     #[test]
