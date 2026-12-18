@@ -47,6 +47,18 @@ pub(crate) struct AgentResearch {
 
 /// Maximum number of tool-execution rounds (the final answer is not a round).
 const MAX_TOOL_ROUNDS: usize = 4;
+/// Time a model step must leave behind for one tool batch + the forced final
+/// answer. The old 22s step cap with a 20s reserve timed out on cold-cache
+/// DeepSeek runs before any research happened, which then fell through to the
+/// pool models instead of the main model.
+const AGENT_ROUND_RESERVE_SECS: u64 = 30;
+/// Upper bound for a single research step call.
+const AGENT_ROUND_CALL_CAP_SECS: u64 = 55;
+/// Minimum step call budget worth starting (a tiny call always times out).
+const AGENT_MIN_CALL_SECS: u64 = 12;
+/// Minimum time left before running a tool batch: tools can take ~20s and the
+/// final answer still needs room for another model call.
+const AGENT_TOOL_RESERVE_SECS: u64 = 40;
 /// Characters kept from the research transcript (newest tail wins).
 const TRANSCRIPT_MAX_CHARS: usize = 12_000;
 /// Exchange-rate cache lifetime (the upstream provider updates daily).
@@ -67,6 +79,7 @@ pub(crate) async fn run_agent_research(
     cmc: &Arc<CryptoClient>,
     question: &str,
     base_prompt: &str,
+    session_id: &str,
     local_only: bool,
     progress_tx: Option<&UnboundedSender<String>>,
     ask_remaining: &(dyn Fn() -> Duration + Send + Sync),
@@ -95,14 +108,14 @@ pub(crate) async fn run_agent_research(
     let mut step = 0usize;
 
     for round in 0..MAX_TOOL_ROUNDS {
-        // Need enough time for the model call AND a final answer afterwards.
-        if left() < Duration::from_secs(25) {
+        // Need enough time for the model call AND the tools/final answer after it.
+        if left() < Duration::from_secs(AGENT_ROUND_RESERVE_SECS + AGENT_MIN_CALL_SECS) {
             break;
         }
         let call_budget = left()
-            .saturating_sub(Duration::from_secs(20))
-            .min(Duration::from_secs(22));
-        if call_budget < Duration::from_secs(5) {
+            .saturating_sub(Duration::from_secs(AGENT_ROUND_RESERVE_SECS))
+            .min(Duration::from_secs(AGENT_ROUND_CALL_CAP_SECS));
+        if call_budget < Duration::from_secs(AGENT_MIN_CALL_SECS) {
             break;
         }
         let turn_instruction = if transcript.trim().is_empty() {
@@ -132,7 +145,12 @@ pub(crate) async fn run_agent_research(
         );
         let comp = match tokio::time::timeout(
             call_budget,
-            commandcode::complete(Purpose::Ask, &prompt, None),
+            commandcode::complete_with_session(
+                Purpose::Ask,
+                &prompt,
+                None,
+                Some(session_id),
+            ),
         )
         .await
         {
@@ -184,7 +202,7 @@ pub(crate) async fn run_agent_research(
         }
 
         // Tools requested — make sure there is room to run them and still finish.
-        if left() < Duration::from_secs(20) {
+        if left() < Duration::from_secs(AGENT_TOOL_RESERVE_SECS) {
             break;
         }
         step += 1;
@@ -227,7 +245,7 @@ pub(crate) async fn run_agent_research(
     }
     match tokio::time::timeout(
         final_budget,
-        commandcode::complete(Purpose::Ask, &prompt, None),
+        commandcode::complete_with_session(Purpose::Ask, &prompt, None, Some(session_id)),
     )
     .await
     {

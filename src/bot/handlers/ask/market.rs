@@ -227,6 +227,9 @@ pub(crate) async fn build_market_data(
                     }
                     let holdings_by_sym = p.holdings_by_symbol();
                     let mut lines = Vec::new();
+                    let mut below: Vec<String> = Vec::new();
+                    let mut above: Vec<String> = Vec::new();
+                    let mut at_or_none: Vec<String> = Vec::new();
                     let mut total_val = 0.0f64;
                     let mut covered_cost = 0.0f64;
                     let mut unpriced: Vec<String> = Vec::new();
@@ -266,6 +269,11 @@ pub(crate) async fn build_market_data(
                         } else {
                             "AT"
                         };
+                        match label {
+                            "BELOW" => below.push(sym.clone()),
+                            "ABOVE" => above.push(sym.clone()),
+                            _ => at_or_none.push(sym.clone()),
+                        }
                         lines.push(format!(
                             "• {sym}: {amt:.6} @ avg ${} → now ${} ({:+.1}%) | unrealized {:+.2} USD | vs avg: {}",
                             crate::format::format_thousands(avg, 2),
@@ -297,14 +305,32 @@ pub(crate) async fn build_market_data(
                     } else {
                         "BREAKEVEN"
                     };
+                    // Deterministic membership summary: the model tends to read
+                    // the user's goal text ("buy ETH, SOL, LINK below average")
+                    // as a present-tense fact and then claims coins are below
+                    // average when the per-asset labels say ABOVE. This line is
+                    // the single source of truth for above/below membership.
+                    below.sort();
+                    above.sort();
+                    at_or_none.sort();
+                    let fmt_members = |v: &[String]| {
+                        if v.is_empty() {
+                            "none".to_string()
+                        } else {
+                            v.join(", ")
+                        }
+                    };
                     let mut block = format!(
-                        "PORTFOLIO P&L (live quotes vs avg buy):\n{}\n\nPORTFOLIO TOTAL (deterministic, computed from live quotes — use verbatim):\n• Total value: {} USD | Cost basis: {} USD | Net unrealized P&L: {:+.2} USD ({:+.2}%)\n• Verdict: {}\n",
+                        "PORTFOLIO P&L (live quotes vs avg buy):\n{}\n\nPORTFOLIO TOTAL (deterministic, computed from live quotes — use verbatim):\n• Total value: {} USD | Cost basis: {} USD | Net unrealized P&L: {:+.2} USD ({:+.2}%)\n• Verdict: {}\n• vs average (deterministic ground truth — use verbatim): BELOW avg: {} | ABOVE avg: {} | AT/NO avg: {}\n",
                         lines.join("\n"),
                         crate::format::format_thousands(total_val, 2),
                         crate::format::format_thousands(covered_cost, 2),
                         net_pnl,
                         net_pct,
-                        verdict
+                        verdict,
+                        fmt_members(&below),
+                        fmt_members(&above),
+                        fmt_members(&at_or_none)
                     );
                     if !unpriced.is_empty() {
                         block.push_str(&format!(

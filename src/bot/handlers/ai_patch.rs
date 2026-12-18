@@ -38,6 +38,7 @@ async fn call_fallback_models(
     config: &Config,
     prompt: &str,
     preferred_model: Option<&str>,
+    session_id: &str,
 ) -> anyhow::Result<String> {
     use crate::crypto::ai::providers::call_any_model;
 
@@ -46,10 +47,11 @@ async fn call_fallback_models(
     if crate::crypto::ai::commandcode::is_configured() {
         match tokio::time::timeout(
             std::time::Duration::from_secs(90),
-            crate::crypto::ai::commandcode::complete(
+            crate::crypto::ai::commandcode::complete_with_session(
                 crate::crypto::ai::commandcode::Purpose::Patch,
                 prompt,
                 None,
+                Some(session_id),
             ),
         )
         .await
@@ -948,6 +950,10 @@ pub async fn handle_patch_cmd(
     }
 
     let user_id = msg.from().map(|u| u.id.0).unwrap_or(msg.chat.id.0 as u64);
+    // One stable CommandCode session per user conversation so prompt caching
+    // works across the writer and critic calls.
+    let patch_session_id =
+        crate::crypto::ai::commandcode::conversation_session_id("patch", &user_id.to_string());
 
     let (portfolio_snapshot, portfolio_clone) =
         store.read(user_id, |p| (build_portfolio_snapshot(p), p.clone()));
@@ -998,16 +1004,21 @@ pub async fn handle_patch_cmd(
         };
 
         // Writer: generate the patch
-        draft =
-            match call_fallback_models(&client, &config, &gen_prompt, preferred_model.as_deref())
-                .await
-            {
-                Ok(d) => d,
-                Err(e) => {
-                    last_error = e.to_string();
-                    continue;
-                }
-            };
+        draft = match call_fallback_models(
+            &client,
+            &config,
+            &gen_prompt,
+            preferred_model.as_deref(),
+            &patch_session_id,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                last_error = e.to_string();
+                continue;
+            }
+        };
 
         // Critic: validate the patch against the portfolio
         let critic_prompt =
@@ -1017,6 +1028,7 @@ pub async fn handle_patch_cmd(
             &config,
             &critic_prompt,
             preferred_model.as_deref(),
+            &patch_session_id,
         )
         .await
         {

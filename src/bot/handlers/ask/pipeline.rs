@@ -289,7 +289,7 @@ pub async fn execute_ask_pipeline(
             .filter(|g| g.active && !g.done)
             .map(|g| {
                 format!(
-                    "- ACTIVE GOAL #{}: {} (set {})",
+                    "- ACTIVE GOAL #{} (condition to monitor — NOT a current fact): {} (set {})",
                     g.id,
                     g.text,
                     g.created_at.format("%Y-%m-%d")
@@ -310,7 +310,10 @@ pub async fn execute_ask_pipeline(
         parts.push(
             "IMPORTANT: AI's own past recommendations are NOT user decisions. Only the memos and \
              goals above reflect the user's actual choices. Never claim the user decided something \
-             unless it is written here."
+             unless it is written here. Active goals are conditions the user wants monitored, not \
+             current price facts: a goal like \"buy ETH, SOL, LINK when below average\" does NOT \
+             mean those coins are below average now. Current above/below-average status comes ONLY \
+             from the live PORTFOLIO P&L labels and the deterministic \"vs average\" membership line."
                 .to_string(),
         );
         parts.join("\n\n")
@@ -332,6 +335,14 @@ pub async fn execute_ask_pipeline(
     let ask_history_str = format_thread_context(&thread_name, &thread_history);
     let cc_history_str =
         format_thread_context_with_limit(&thread_name, &thread_history, THREAD_MSG_CHARS_CC);
+    // One CommandCode session id per conversation thread: the gateway reuses
+    // its prompt cache across requests carrying the same session id, and the
+    // header is mandatory on the Provider API from 2026-12-23.
+    let ask_session_id =
+        crate::crypto::ai::commandcode::conversation_session_id(
+            "ask",
+            &format!("{user_id}:{thread_name}"),
+        );
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -385,6 +396,7 @@ pub async fn execute_ask_pipeline(
             &cmc,
             question,
             &agent_base_prompt,
+            &ask_session_id,
             local_only,
             progress_tx.as_ref(),
             &remaining,
@@ -559,87 +571,81 @@ pub async fn execute_ask_pipeline(
         ))
     } else {
         let ai_budget = budget_slice(remaining(), ASK_FIRST_CALL_SECS);
+        // High-priority path: Command Code DeepSeek Flash handles direct /ask.
+        // When the agent ran but produced no answer (it already spent some of
+        // the interval on CommandCode), still allow one bounded direct CC retry
+        // if real time remains, always keeping a pool slice as a safety net.
+        let mut cc_budget =
+            std::cmp::min(ai_budget, std::time::Duration::from_secs(ASK_CC_FIRST_SECS));
         if agent_attempted {
-            // The agent already spent its CommandCode calls this turn (and
-            // returned no answer), so don't spend another one — answer with
-            // the historical pool using the remaining budget.
-            pool_answer(
-                &client,
-                &config,
-                &pool_prompt,
-                preferred_model.as_deref(),
-                sqlite.clone(),
-                ai_budget,
-            )
-            .await
-        } else {
-            let cc_budget =
-                std::cmp::min(ai_budget, std::time::Duration::from_secs(ASK_CC_FIRST_SECS));
-            let ai_started = std::time::Instant::now();
+            cc_budget = cc_budget.saturating_sub(std::time::Duration::from_secs(15));
+        }
+        let ai_started = std::time::Instant::now();
 
-            // High-priority path: Command Code DeepSeek Flash handles direct /ask.
-            // On any failure (no key, budget, timeout, bad answer) fall back to the
-            // historical free/paid pool within the remaining time slice.
-            let cc_result = if crate::crypto::ai::commandcode::is_configured() {
-                Some(
-                    match tokio::time::timeout(
-                        cc_budget,
-                        crate::crypto::ai::commandcode::complete(
-                            crate::crypto::ai::commandcode::Purpose::Ask,
-                            &cc_prompt,
-                            None,
-                        ),
+        // On any failure (no key, budget, timeout, bad answer) fall back to the
+        // historical free/paid pool within the remaining time slice.
+        let cc_result = if crate::crypto::ai::commandcode::is_configured()
+            && cc_budget >= std::time::Duration::from_secs(15)
+        {
+            Some(
+                match tokio::time::timeout(
+                    cc_budget,
+                    crate::crypto::ai::commandcode::complete_with_session(
+                        crate::crypto::ai::commandcode::Purpose::Ask,
+                        &cc_prompt,
+                        None,
+                        Some(&ask_session_id),
+                    ),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "CommandCode timed out after {}s",
+                        cc_budget.as_secs()
+                    )),
+                },
+            )
+        } else {
+            None
+        };
+
+        let pool_budget = ai_budget.saturating_sub(ai_started.elapsed());
+        match cc_result {
+            Some(Ok(comp)) if !comp.text.trim().is_empty() => {
+                tracing::info!(
+                    "Ask: CommandCode answered via {} ({} tokens, {} cached)",
+                    comp.model,
+                    comp.tokens,
+                    comp.cached_tokens
+                );
+                Ok(format!(
+                    "{}\n\n_Gen: {} (CommandCode)_",
+                    comp.text.trim(),
+                    comp.model
+                ))
+            }
+            other => {
+                if let Some(Err(e)) = &other {
+                    tracing::warn!(
+                        "Ask: CommandCode attempt failed ({}); falling back to pool",
+                        crate::format::redact_secrets(&e.to_string())
+                    );
+                }
+                if pool_budget < std::time::Duration::from_secs(10) {
+                    Err(anyhow::anyhow!(
+                        "Ask: CommandCode failed and no time left for the AI pool"
+                    ))
+                } else {
+                    pool_answer(
+                        &client,
+                        &config,
+                        &pool_prompt,
+                        preferred_model.as_deref(),
+                        sqlite.clone(),
+                        pool_budget,
                     )
                     .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => Err(anyhow::anyhow!(
-                            "CommandCode timed out after {}s",
-                            cc_budget.as_secs()
-                        )),
-                    },
-                )
-            } else {
-                None
-            };
-
-            let pool_budget = ai_budget.saturating_sub(ai_started.elapsed());
-            match cc_result {
-                Some(Ok(comp)) if !comp.text.trim().is_empty() => {
-                    tracing::info!(
-                        "Ask: CommandCode answered via {} ({} tokens, {} cached)",
-                        comp.model,
-                        comp.tokens,
-                        comp.cached_tokens
-                    );
-                    Ok(format!(
-                        "{}\n\n_Gen: {} (CommandCode)_",
-                        comp.text.trim(),
-                        comp.model
-                    ))
-                }
-                other => {
-                    if let Some(Err(e)) = &other {
-                        tracing::warn!(
-                            "Ask: CommandCode attempt failed ({}); falling back to pool",
-                            crate::format::redact_secrets(&e.to_string())
-                        );
-                    }
-                    if pool_budget < std::time::Duration::from_secs(10) {
-                        Err(anyhow::anyhow!(
-                            "Ask: CommandCode failed and no time left for the AI pool"
-                        ))
-                    } else {
-                        pool_answer(
-                            &client,
-                            &config,
-                            &pool_prompt,
-                            preferred_model.as_deref(),
-                            sqlite.clone(),
-                            pool_budget,
-                        )
-                        .await
-                    }
                 }
             }
         }
@@ -673,6 +679,7 @@ pub async fn execute_ask_pipeline(
                     preferred_model.as_deref(),
                     sqlite.clone(),
                     true, // manual /ask: Command Code goes first
+                    &ask_session_id,
                 ),
             )
             .await

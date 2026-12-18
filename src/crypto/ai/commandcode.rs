@@ -657,6 +657,8 @@ async fn fetch_catalog() -> anyhow::Result<Value> {
         .get(&url)
         .header("Authorization", format!("Bearer {key}"))
         .header("Accept", "application/json")
+        .header("CommandCode-Session-Id", "cryptograph-catalog")
+        .header("x-session-id", "cryptograph-catalog")
         .header("User-Agent", "CryptographBot/1.0")
         .send()
         .await?;
@@ -973,6 +975,7 @@ async fn send_anthropic(
     model: &str,
     purpose: Purpose,
     prompt: &str,
+    session: &str,
 ) -> Result<(String, i64, i64), SendError> {
     let url = format!("{}/messages", base_url());
     let body = build_messages_body(model, purpose, prompt, max_tokens());
@@ -983,7 +986,8 @@ async fn send_anthropic(
         .header("Accept", "application/json")
         .header("anthropic-version", ANTHROPIC_VERSION)
         .header("anthropic-beta", ANTHROPIC_CACHE_BETA)
-        .header("x-session-id", format!("cryptograph-{}", purpose.key()))
+        .header("CommandCode-Session-Id", session)
+        .header("x-session-id", session)
         .header("User-Agent", "CryptographBot/1.0")
         .json(&body)
         .send()
@@ -1010,6 +1014,7 @@ async fn send_chat(
     model: &str,
     purpose: Purpose,
     prompt: &str,
+    session: &str,
 ) -> Result<(String, i64, i64), SendError> {
     let url = format!("{}/chat/completions", base_url());
     let body = build_chat_body(model, purpose, prompt, max_tokens());
@@ -1018,7 +1023,8 @@ async fn send_chat(
         .header("Authorization", format!("Bearer {}", api_key()))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .header("x-session-id", format!("cryptograph-{}", purpose.key()))
+        .header("CommandCode-Session-Id", session)
+        .header("x-session-id", session)
         .header("User-Agent", "CryptographBot/1.0")
         .json(&body)
         .send()
@@ -1047,14 +1053,15 @@ async fn send_once(
     model: &str,
     purpose: Purpose,
     prompt: &str,
+    session: &str,
 ) -> Result<(String, i64, i64), SendError> {
-    match send_anthropic(http, model, purpose, prompt).await {
+    match send_anthropic(http, model, purpose, prompt, session).await {
         Ok(v) => Ok(v),
         Err(SendError::Unsupported(first)) => {
             tracing::debug!(
                 "CommandCode /messages unsupported ({first}); trying /chat/completions"
             );
-            match send_chat(http, model, purpose, prompt).await {
+            match send_chat(http, model, purpose, prompt, session).await {
                 Ok(v) => Ok(v),
                 Err(SendError::Unsupported(second)) => Err(SendError::Unsupported(format!(
                     "messages: {first}; chat: {second}"
@@ -1066,6 +1073,96 @@ async fn send_once(
     }
 }
 
+/// Fallback session id when the caller has no conversation identity.
+fn default_session(purpose: Purpose) -> String {
+    format!("cryptograph-{}", purpose.key())
+}
+
+/// Sanitize a session id into printable ASCII, at most 256 characters.
+///
+/// Command Code (from 2026-12-23) rejects requests without a
+/// `CommandCode-Session-Id` header and only accepts a printable ASCII string
+/// up to 256 chars. Conversation keys may contain Cyrillic thread names, so
+/// callers should normally hash them via [`conversation_session_id`]; this is
+/// the last-line guard for any raw input.
+pub fn sanitize_session_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| (' '..='~').contains(c))
+        .take(256)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "cryptograph-session".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Stable session id for one logical conversation.
+///
+/// Command Code wants one session id per conversation so the gateway can reuse
+/// its prompt cache; reusing the same id across turns of the same thread also
+/// keeps cache reads high. The key is hashed (FNV-1a 64) so the id is always
+/// printable ASCII regardless of the thread name, and deterministic across
+/// processes/restarts.
+pub fn conversation_session_id(scope: &str, conversation_key: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in conversation_key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let scope_clean: String = scope
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let scope = if scope_clean.is_empty() {
+        "chat"
+    } else {
+        scope_clean.as_str()
+    };
+    format!("cryptograph-{scope}-{hash:016x}")
+}
+
+/// RAII guard for a [`super::commandcode_budget::CommandCodeBudget`]
+/// reservation. If the future holding it is cancelled (for example by an outer
+/// `tokio::time::timeout`), `Drop` releases the reserved tokens — otherwise the
+/// old code leaked the reservation and the monthly budget slowly shrank.
+struct ReservationGuard {
+    budget: &'static super::commandcode_budget::CommandCodeBudget,
+    reserved: i64,
+    settled: bool,
+}
+
+impl ReservationGuard {
+    fn new(
+        budget: &'static super::commandcode_budget::CommandCodeBudget,
+        reserved: i64,
+    ) -> Self {
+        Self {
+            budget,
+            reserved,
+            settled: false,
+        }
+    }
+
+    fn settle(&mut self, tokens: i64) {
+        self.budget.settle(self.reserved, tokens);
+        self.settled = true;
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            // Nothing was delivered; release the token reservation. The request
+            // slot stays counted, which is the conservative direction.
+            self.budget.cancel(self.reserved);
+        }
+    }
+}
+
 /// Run a completion with automatic model resolution and budget metering.
 ///
 /// `model_override` pins a model id; `None` resolves the latest regular Flash.
@@ -1073,6 +1170,21 @@ pub async fn complete(
     purpose: Purpose,
     prompt: &str,
     model_override: Option<&str>,
+) -> anyhow::Result<Completion> {
+    complete_with_session(purpose, prompt, model_override, None).await
+}
+
+/// Like [`complete`], but sends a conversation-scoped session id.
+///
+/// Command Code requires the `CommandCode-Session-Id` header on every Provider
+/// API request (effective 2026-12-23); one id per conversation enables prompt
+/// cache reuse across turns. When `session_id` is `None` a stable
+/// purpose-scoped default is used.
+pub async fn complete_with_session(
+    purpose: Purpose,
+    prompt: &str,
+    model_override: Option<&str>,
+    session_id: Option<&str>,
 ) -> anyhow::Result<Completion> {
     if !is_configured() {
         anyhow::bail!("COMMANDCODE_API_KEY not configured");
@@ -1087,6 +1199,11 @@ pub async fn complete(
     let reserved = budget
         .reserve(prompt)
         .map_err(|e| anyhow::anyhow!("CommandCode budget exhausted: {e}"))?;
+    let mut reservation = ReservationGuard::new(budget, reserved);
+
+    let session = session_id
+        .map(sanitize_session_id)
+        .unwrap_or_else(|| default_session(purpose));
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(150))
@@ -1105,7 +1222,7 @@ pub async fn complete(
     let mut attempt = 0;
     let result = loop {
         attempt += 1;
-        match send_once(&http, &model, purpose, prompt).await {
+        match send_once(&http, &model, purpose, prompt, &session).await {
             Ok(v) => break Ok(v),
             Err(SendError::ModelGone(e)) if attempt == 1 && pinned.is_none() => {
                 tracing::warn!("CommandCode model {model} is gone ({e}); re-resolving once");
@@ -1130,14 +1247,15 @@ pub async fn complete(
 
     match result {
         Ok((text, tokens, cached)) => {
-            budget.settle(reserved, tokens);
+            reservation.settle(tokens);
             budget.record_daily(&model, tokens);
             tracing::info!(
-                "CommandCode {} ok: {} tokens ({} cached) via {}",
+                "CommandCode {} ok: {} tokens ({} cached) via {} (session {})",
                 purpose.key(),
                 tokens,
                 cached,
-                model
+                model,
+                session
             );
             Ok(Completion {
                 text,
@@ -1146,12 +1264,7 @@ pub async fn complete(
                 cached_tokens: cached,
             })
         }
-        Err(e) => {
-            // Nothing was delivered; release the token reservation. The request
-            // slot stays counted, which is the conservative direction.
-            budget.cancel(reserved);
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1272,5 +1385,41 @@ mod tests {
             select_latest_flash(&cards).as_deref(),
             Some("deepseek/deepseek-v4.1-flash")
         );
+    }
+
+    #[test]
+    fn session_ids_are_printable_ascii_and_bounded() {
+        // Cyrillic thread names must never reach the header verbatim.
+        let raw = "\u{442}\u{435}\u{43c}\u{430} \u{432}\u{43e}\u{43f}\u{440}\u{43e}\u{441}";
+        let s = sanitize_session_id(raw);
+        assert!(s.is_ascii(), "session id must be printable ASCII: {s}");
+        assert!(!s.is_empty());
+        assert!(s.len() <= 256);
+
+        // Long input is truncated to the gateway limit.
+        let long = "a".repeat(1000);
+        assert_eq!(sanitize_session_id(&long).len(), 256);
+
+        // Blank / non-printable input falls back to a valid default.
+        assert_eq!(sanitize_session_id("   "), "cryptograph-session");
+        assert_eq!(sanitize_session_id("\u{1}\u{1}"), "cryptograph-session");
+    }
+
+    #[test]
+    fn conversation_session_id_is_stable_and_thread_scoped() {
+        let a = conversation_session_id("ask", "42:main");
+        let b = conversation_session_id("ask", "42:main");
+        let c = conversation_session_id("ask", "42:other");
+        assert_eq!(a, b, "same conversation must produce the same session id");
+        assert_ne!(a, c, "a different thread must produce a new session id");
+        assert!(a.starts_with("cryptograph-ask-"));
+        assert!(a.is_ascii() && a.len() <= 256);
+
+        // Cyrillic thread name still yields a valid ASCII id.
+        let cyr = conversation_session_id("ask", "42:\u{43a}\u{440}\u{438}\u{43f}\u{442}\u{43e}");
+        assert!(cyr.is_ascii() && !cyr.contains(' '));
+
+        // Scope is sanitized and a non-alphanumeric scope falls back to "chat".
+        assert!(conversation_session_id("!!!", "k").starts_with("cryptograph-chat-"));
     }
 }

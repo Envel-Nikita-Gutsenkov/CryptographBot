@@ -27,6 +27,7 @@ pub(crate) async fn reflect_and_refine(
     preferred_model: Option<&str>,
     sqlite: std::sync::Arc<crate::db::SqliteStore>,
     use_priority: bool,
+    session_id: &str,
 ) -> Option<String> {
     let models = crate::crypto::ai::pools::get_available_models(Some("watcher"));
     let coins = if detected.is_empty() {
@@ -218,6 +219,7 @@ pub(crate) async fn reflect_and_refine(
             preferred_model,
             sqlite,
             use_priority,
+            session_id,
         )
         .await;
     }
@@ -272,6 +274,7 @@ pub(crate) async fn reflect_and_refine(
         preferred_model,
         sqlite,
         use_priority,
+        session_id,
     )
     .await
 }
@@ -287,14 +290,16 @@ async fn regenerate(
     preferred_model: Option<&str>,
     sqlite: std::sync::Arc<crate::db::SqliteStore>,
     use_priority: bool,
+    session_id: &str,
 ) -> Option<String> {
     if use_priority && crate::crypto::ai::commandcode::is_configured() {
         let cc = tokio::time::timeout(
             std::time::Duration::from_secs(90),
-            crate::crypto::ai::commandcode::complete(
+            crate::crypto::ai::commandcode::complete_with_session(
                 crate::crypto::ai::commandcode::Purpose::Ask,
                 refine_prompt,
                 None,
+                Some(session_id),
             ),
         )
         .await;

@@ -459,7 +459,7 @@ pub(crate) fn build_user_context(store: &Store, user_id: u64) -> (String, String
             .filter(|g| g.active && !g.done)
             .map(|g| {
                 format!(
-                    "- ACTIVE GOAL #{}: {} (set {})",
+                    "- ACTIVE GOAL #{} (condition to monitor — NOT a current fact): {} (set {})",
                     g.id,
                     g.text,
                     g.created_at.format("%Y-%m-%d")
