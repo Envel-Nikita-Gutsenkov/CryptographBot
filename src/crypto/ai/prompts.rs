@@ -409,6 +409,7 @@ pub fn build_ask_prompt_with_budget(
          Rely STRICTLY on the actual pre-calculated numbers provided in CURRENT MARKET DATA and ON-CHAIN & MARKET INTELLIGENCE (current price, 30d, 90d, 1y/365d, 2y/730d percentage changes, 1-2Y High/Peak ATH, Discount %, TVL, Funding Rates, Long/Short ratios, and Mempool fees).\n\
          DO NOT perform manual math calculations or re-estimate percentages; use the provided numbers as exact ground truth facts.\n\
          Your job is to act strictly as an ANALYST and STORYTELLER: explain what these calculated figures mean for the investor in plain language without re-calculating them.\n\n\
+         PORTFOLIO TOTAL RULE: the PORTFOLIO P&L block contains a deterministic PORTFOLIO TOTAL line computed from live quotes — copy its numbers and Verdict verbatim. NEVER sum or subtract per-asset P&L yourself and NEVER call the portfolio profitable when Net unrealized P&L is negative (or a loss when positive). Each asset line is tagged vs avg: ABOVE / BELOW / AT — never claim a coin is below its average buy price unless its line says BELOW (and vice versa).\n\n\
          Provide a detailed answer, BUT strictly focus on the user's explicit question. \
          CRITICAL CONTEXT RULE: Do NOT dump irrelevant macroeconomic or regulatory news into your response if the user's question is purely mathematical, technical, or focused on specific metrics (e.g. \"calculate discounts\"). Only use the News and Macro context if it directly answers the user's prompt. Avoid \"information bloat\".\n\n\
          If the user asks about an Ondo (RWA) token (like QQQON, SPYON, etc.), and you have TRADFI RWA ANCHORS data (like Real_Price_USD for QQQ), you MUST explicitly calculate and state the premium or discount of the tokenized asset vs the real asset (e.g. \"QQQON trades at a 0.15% premium to the real QQQ ETF\"). Assume the tokenized asset shares the long-term historical performance of its real-world counterpart; do not penalize it for lacking long-term on-chain metrics.\n\n\
@@ -799,18 +800,7 @@ mod tests {
         );
 
         let pool = build_ask_prompt(
-            args.0,
-            args.1,
-            args.2,
-            args.3,
-            args.4,
-            args.5,
-            args.6,
-            args.7,
-            None,
-            None,
-            "",
-            "en",
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, None, None, "", "en",
         );
         assert!(
             pool.len() <= ASK_POOL_PROMPT_CHAR_BUDGET,
@@ -914,6 +904,7 @@ mod tests {
         assert!(prompt.contains(question));
         assert!(prompt.contains(portfolio));
         assert!(prompt.contains("BTC 75000"));
+        assert!(prompt.contains("PORTFOLIO TOTAL RULE"));
         assert!(!prompt.contains("truncated to fit provider window"));
     }
 

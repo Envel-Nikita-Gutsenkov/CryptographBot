@@ -25,7 +25,32 @@ const RU_ACCEPT_LANGUAGE: &str = "ru-RU,ru;q=0.9,en-US;q=0.7,en;q=0.6";
 const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 /// Hard ceiling on a search response body before it is treated as truncated.
 const MAX_SEARCH_BODY_BYTES: usize = 1_500_000;
-const SEARCH_HTTP_TIMEOUT_SECS: u64 = 12;
+/// Default per-provider HTTP timeout. Overridable via `SEARCH_HTTP_TIMEOUT_SECS`
+/// (clamped to 4..=15 s) so one hung provider cannot eat the whole tool budget.
+const DEFAULT_SEARCH_HTTP_TIMEOUT_SECS: u64 = 9;
+
+pub(crate) fn search_http_timeout_secs() -> u64 {
+    std::env::var("SEARCH_HTTP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SEARCH_HTTP_TIMEOUT_SECS)
+        .clamp(4, 15)
+}
+
+/// ASCII-only sniff for bot-challenge / captcha pages. Callers run it only when
+/// the parsed result list is empty so ordinary pages containing the word
+/// "challenge" never trip it.
+pub(crate) fn looks_like_challenge(body: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "captcha",
+        "unusual traffic",
+        "are you a robot",
+        "verify you are human",
+        "anomaly",
+        "challenge",
+    ];
+    MARKERS.iter().any(|marker| contains_ascii_ci(body, marker))
+}
 
 // --- HTTP providers --------------------------------------------------------
 
@@ -56,7 +81,7 @@ fn search_headers(
         .header("User-Agent", USER_AGENT)
         .header("Accept", ACCEPT)
         .header("Accept-Language", accept_language)
-        .timeout(Duration::from_secs(SEARCH_HTTP_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(search_http_timeout_secs()))
 }
 
 /// Brave's public HTML search endpoint. Results are cloaked behind `/go/v1/`
@@ -84,10 +109,10 @@ pub async fn brave_search_html(
     let body = read_body_capped(resp, MAX_SEARCH_BODY_BYTES)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-    if contains_ascii_ci(&body, "captcha") || contains_ascii_ci(&body, "challenge") {
+    let mut results = parse_brave_results(&body);
+    if results.is_empty() && looks_like_challenge(&body) {
         anyhow::bail!("Brave returned a bot challenge");
     }
-    let mut results = parse_brave_results(&body);
     results.truncate(max_results.max(1));
     Ok(results)
 }
@@ -126,11 +151,7 @@ pub async fn duckduckgo_html_search(
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut results = parse_duckduckgo_results(&body);
-    if results.is_empty()
-        && (contains_ascii_ci(&body, "captcha")
-            || contains_ascii_ci(&body, "challenge")
-            || contains_ascii_ci(&body, "anomaly"))
-    {
+    if results.is_empty() && looks_like_challenge(&body) {
         anyhow::bail!("DuckDuckGo returned a bot challenge");
     }
     results.truncate(max_results.max(1));
@@ -165,6 +186,85 @@ pub async fn bing_rss_search(
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut results = parse_bing_rss(&body);
+    if results.is_empty() && looks_like_challenge(&body) {
+        anyhow::bail!("Bing returned a bot challenge");
+    }
+    results.truncate(max_results.max(1));
+    Ok(results)
+}
+
+/// Bing News RSS (`format=rss`). Direct links are hidden behind an `apiclick`
+/// redirect carrying the target in the `url` query parameter.
+pub async fn bing_news_rss_search(
+    client: &Client,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<SearchResult>> {
+    let count = max_results.clamp(1, 10);
+    let accept_language = if accepts_russian(query) {
+        RU_ACCEPT_LANGUAGE
+    } else {
+        DEFAULT_ACCEPT_LANGUAGE
+    };
+    let url = format!(
+        "https://www.bing.com/news/search?q={}&format=rss&count={}",
+        percent_encode(query),
+        count
+    );
+    let resp = search_headers(client.get(&url), accept_language)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("BingNews HTTP {}", resp.status());
+    }
+    let body = read_body_capped(resp, MAX_SEARCH_BODY_BYTES)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut results = parse_bing_news_rss(&body);
+    if results.is_empty() && looks_like_challenge(&body) {
+        anyhow::bail!("BingNews returned a bot challenge");
+    }
+    results.truncate(max_results.max(1));
+    Ok(results)
+}
+
+/// Google News RSS search. Links point at `news.google.com/rss/articles/...`
+/// redirects; the originating outlet is in the `<source>` tag or a font span.
+pub async fn google_news_rss_search(
+    client: &Client,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<SearchResult>> {
+    let cyrillic = accepts_russian(query);
+    let accept_language = if cyrillic {
+        RU_ACCEPT_LANGUAGE
+    } else {
+        DEFAULT_ACCEPT_LANGUAGE
+    };
+    let url = if cyrillic {
+        format!(
+            "https://news.google.com/rss/search?q={}&hl=ru&gl=RU&ceid=RU:ru",
+            percent_encode(query)
+        )
+    } else {
+        format!(
+            "https://news.google.com/rss/search?q={}&hl=en-US&gl=US&ceid=US:en",
+            percent_encode(query)
+        )
+    };
+    let resp = search_headers(client.get(&url), accept_language)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("GoogleNews HTTP {}", resp.status());
+    }
+    let body = read_body_capped(resp, MAX_SEARCH_BODY_BYTES)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut results = parse_google_news_rss(&body);
+    if results.is_empty() && looks_like_challenge(&body) {
+        anyhow::bail!("GoogleNews returned a bot challenge");
+    }
     results.truncate(max_results.max(1));
     Ok(results)
 }
@@ -215,6 +315,183 @@ fn xml_tag(block: &str, tag: &str) -> String {
         return String::new();
     };
     decode_entities(&clean_inline(&rest[..end]))
+}
+
+/// Like `xml_tag` but tolerates attributes on the opening tag, e.g.
+/// `<source url="https://www.reuters.com">Reuters</source>`.
+fn xml_tag_any_attrs(block: &str, tag: &str) -> String {
+    let needle = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let bytes = block.as_bytes();
+    let mut cursor = 0;
+    while let Some(offset) = block[cursor..].find(&needle) {
+        let start = cursor + offset;
+        let after = start + needle.len();
+        let boundary = bytes.get(after).copied();
+        if matches!(
+            boundary,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')
+        ) {
+            let Some(gt_rel) = block[after..].find('>') else {
+                return String::new();
+            };
+            let inner_start = after + gt_rel + 1;
+            let Some(end_rel) = block[inner_start..].find(&close) else {
+                return String::new();
+            };
+            return decode_entities(&clean_inline(&block[inner_start..inner_start + end_rel]));
+        }
+        cursor = after;
+    }
+    String::new()
+}
+
+fn query_param(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let haystack = raw;
+    let mut cursor = 0;
+    while let Some(offset) = haystack[cursor..].find(&needle) {
+        let start = cursor + offset;
+        let preceded =
+            start == 0 || matches!(haystack.as_bytes().get(start - 1), Some(b'?') | Some(b'&'));
+        let param_start = start + needle.len();
+        if preceded {
+            let rest = &haystack[param_start..];
+            let end = rest
+                .find(|c| matches!(c, '&' | '#' | ' ' | '\t' | '\n' | '\r'))
+                .unwrap_or(rest.len());
+            return Some(rest[..end].to_string());
+        }
+        cursor = param_start;
+    }
+    None
+}
+
+fn news_date(pub_date: &str) -> String {
+    let trimmed = pub_date.trim();
+    chrono::DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+fn news_snippet(pub_date: &str, source: &str, description: &str) -> String {
+    let mut body = clean_inline(description);
+    if !source.is_empty() {
+        if let Some(stripped) = body.strip_suffix(source) {
+            body = stripped
+                .trim_end_matches([' ', '-', ',', ':', '|'])
+                .trim()
+                .to_string();
+        }
+    }
+    let date = news_date(pub_date);
+    let mut prefix: Vec<&str> = Vec::new();
+    if !date.is_empty() {
+        prefix.push(&date);
+    }
+    if !source.is_empty() {
+        prefix.push(source);
+    }
+    if prefix.is_empty() {
+        return clip(&body, 320);
+    }
+    let head = prefix.join(" \u{00b7} ");
+    if body.is_empty() {
+        return clip(&format!("[{head}]"), 320);
+    }
+    clip(&format!("[{head}] {body}"), 320)
+}
+
+fn extract_google_source(description: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r##"(?s)<font[^>]*color="#6f6f6f"[^>]*>(.*?)</font>"##).unwrap()
+    });
+    re.captures(description)
+        .map(|cap| clean_inline(cap.get(1).map(|m| m.as_str()).unwrap_or("")))
+        .unwrap_or_default()
+}
+
+fn bing_news_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(encoded) = query_param(trimmed, "url") {
+        let decoded = percent_decode(&encoded);
+        if decoded.starts_with("https://") || decoded.starts_with("http://") {
+            return Some(decoded);
+        }
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        if let Some(host) = host_of_url(trimmed) {
+            if host == "bing.com" || host == "www.bing.com" {
+                return None;
+            }
+        }
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn google_news_link(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_news_rss(xml: &str, link_of: fn(&str) -> Option<String>) -> Vec<SearchResult> {
+    static ITEM: OnceLock<Regex> = OnceLock::new();
+    let item_re = ITEM.get_or_init(|| Regex::new(r"(?s)<item>(.*?)</item>").unwrap());
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for block in item_re.captures_iter(xml) {
+        let block = block.get(1).map(|m| m.as_str()).unwrap_or("");
+        let title = xml_tag(block, "title");
+        if title.is_empty() {
+            continue;
+        }
+        let raw_link = xml_tag(block, "link");
+        let Some(url) = link_of(&raw_link) else {
+            continue;
+        };
+        let description = xml_tag(block, "description");
+        let tag_source = {
+            let source = xml_tag_any_attrs(block, "source");
+            if source.is_empty() {
+                xml_tag_any_attrs(block, "News:Source")
+            } else {
+                source
+            }
+        };
+        let source = if tag_source.is_empty() {
+            extract_google_source(&description)
+        } else {
+            tag_source
+        };
+        let pub_date = xml_tag(block, "pubDate");
+        let snippet = news_snippet(&pub_date, &source, &description);
+        if seen.insert(url.clone()) {
+            results.push(SearchResult {
+                title: clip(&title, 200),
+                url,
+                snippet,
+                score: 0.45,
+            });
+        }
+    }
+    results
+}
+
+/// Parses Bing News RSS, unwrapping `apiclick` redirect links.
+pub fn parse_bing_news_rss(xml: &str) -> Vec<SearchResult> {
+    parse_news_rss(xml, bing_news_link)
+}
+
+/// Parses Google News RSS, keeping `news.google.com/rss/articles` links.
+pub fn parse_google_news_rss(xml: &str) -> Vec<SearchResult> {
+    parse_news_rss(xml, google_news_link)
 }
 
 /// Parses DuckDuckGo's HTML endpoint.
@@ -1066,6 +1343,72 @@ mod tests {
             .contains("fast and memory-efficient & safe"));
         assert_eq!(results[1].url, "https://doc.rust-lang.org/book/");
         assert_eq!(results[0].score, 0.4);
+    }
+
+    #[test]
+    fn parse_bing_news_rss_unwraps_apiclick_links_and_tags_snippets() {
+        let xml = r#"<?xml version="1.0"?><rss><channel><title>Bing News</title>
+          <item><title>Bitcoin slips below $45,000</title>
+            <link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&amp;c=xyz</link>
+            <description>Bitcoin dropped as &lt;b&gt;ETF&lt;/b&gt; outflows grew.</description>
+            <pubDate>Wed, 16 Dec 2026 12:00:00 GMT</pubDate>
+            <News:Source xmlns:News="http://www.bing.com/news/search?format=rss">Reuters</News:Source>
+          </item>
+          <item><title>No target</title><link>https://www.bing.com/news/apiclick.aspx?aid=1</link>
+            <description>skip</description></item>
+          <item><title>Dup</title><link>https://www.bing.com/news/apiclick.aspx?url=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1</link>
+            <description>dup</description></item>
+        </channel></rss>"#;
+        let results = parse_bing_news_rss(xml);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Bitcoin slips below $45,000");
+        assert_eq!(results[0].url, "https://example.com/a?b=1");
+        assert_eq!(
+            results[0].snippet,
+            "[2026-12-16 · Reuters] Bitcoin dropped as ETF outflows grew."
+        );
+        assert_eq!(results[0].score, 0.45);
+    }
+
+    #[test]
+    fn parse_google_news_rss_keeps_redirect_and_extracts_font_source() {
+        let xml = r##"<?xml version="1.0"?><rss><channel><title>Google News</title>
+          <item><title>Ether drops on macro fears - CoinDesk</title>
+            <link>https://news.google.com/rss/articles/CBMi123?oc=5</link>
+            <description>&lt;a href="https://news.google.com/rss/articles/CBMi123"&gt;Ether drops on macro fears&lt;/a&gt;&amp;nbsp;&amp;nbsp;&lt;font color="#6f6f6f"&gt;CoinDesk&lt;/font&gt;</description>
+            <pubDate>Thu, 17 Dec 2026 09:30:00 GMT</pubDate>
+          </item>
+          <item><title>Solana hacks accelerate</title>
+            <link>https://news.google.com/rss/articles/CBMi456?oc=5</link>
+            <description>Solana lost funds.</description>
+            <pubDate>Thu, 17 Dec 2026 10:00:00 GMT</pubDate>
+            <source url="https://www.theblock.co">The Block</source>
+          </item>
+          <item><title>Bad link</title><link>not-a-url</link><description>skip</description></item>
+        </channel></rss>"##;
+        let results = parse_google_news_rss(xml);
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].url,
+            "https://news.google.com/rss/articles/CBMi123?oc=5"
+        );
+        assert_eq!(
+            results[0].snippet,
+            "[2026-12-17 · CoinDesk] Ether drops on macro fears"
+        );
+        assert_eq!(
+            results[1].snippet,
+            "[2026-12-17 · The Block] Solana lost funds."
+        );
+    }
+
+    #[test]
+    fn looks_like_challenge_only_matches_block_markers() {
+        assert!(looks_like_challenge("Please solve the CAPTCHA to continue"));
+        assert!(looks_like_challenge(
+            "There was unusual traffic from your network"
+        ));
+        assert!(!looks_like_challenge("normal search results about rust"));
     }
 
     #[test]

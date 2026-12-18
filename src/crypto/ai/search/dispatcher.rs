@@ -1,21 +1,33 @@
 use super::budget::BudgetManager;
 use super::exa::exa_search;
-use super::local::local_search;
+use super::local::{jina_ddg_search, local_search};
 use super::tavily::tavily_search;
 use super::types::{SearchProvider, SearchResult};
-use super::web::{bing_rss_search, brave_search_html, duckduckgo_html_search, is_ru_domain_url};
+use super::web::{
+    bing_news_rss_search, bing_rss_search, brave_search_html, duckduckgo_html_search,
+    google_news_rss_search, is_ru_domain_url,
+};
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Per-provider call caps for one user-facing search round. Brave and
 /// DuckDuckGo are effectively unlimited per day, but every provider is still
 /// hard-capped so a runaway loop can never hammer them.
 const BRAVE_MAX_CALLS: u8 = 12;
 const DUCKDUCKGO_MAX_CALLS: u8 = 12;
-const BING_MAX_CALLS: u8 = 10;
-const TAVILY_MAX_CALLS: u8 = 3;
-const EXA_MAX_CALLS: u8 = 3;
+const BING_MAX_CALLS: u8 = 12;
+const BING_NEWS_MAX_CALLS: u8 = 10;
+const GOOGLE_NEWS_MAX_CALLS: u8 = 10;
+const JINA_DDG_MAX_CALLS: u8 = 8;
+const TAVILY_MAX_CALLS: u8 = 4;
+const EXA_MAX_CALLS: u8 = 4;
 const LOCAL_MAX_CALLS: u8 = 10;
+
+const MAX_CACHE_ENTRIES: usize = 200;
+const DEFAULT_CACHE_TTL_SECS: u64 = 300;
+const DEFAULT_COOLDOWN_SECS: u64 = 180;
 
 fn wants_more_results(query_lower: &str) -> bool {
     query_lower.contains("detail")
@@ -74,6 +86,157 @@ fn keep_non_ru(items: Vec<SearchResult>) -> Vec<SearchResult> {
         .into_iter()
         .filter(|r| !is_ru_domain_url(&r.url))
         .collect()
+}
+
+// --- Provider cooldowns ------------------------------------------------------
+
+fn cooldown_secs() -> u64 {
+    std::env::var("SEARCH_PROVIDER_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_COOLDOWN_SECS)
+        .clamp(30, 900)
+}
+
+fn cooldowns() -> &'static Mutex<HashMap<&'static str, Instant>> {
+    static COOLDOWNS: OnceLock<Mutex<HashMap<&'static str, Instant>>> = OnceLock::new();
+    COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cooldown_remaining(name: &'static str) -> Option<Duration> {
+    let mut guard = cooldowns().lock().ok()?;
+    let until = *guard.get(name)?;
+    let now = Instant::now();
+    if until > now {
+        Some(until - now)
+    } else {
+        guard.remove(name);
+        None
+    }
+}
+
+fn mark_cooldown(name: &'static str) {
+    if let Ok(mut guard) = cooldowns().lock() {
+        guard.insert(name, Instant::now() + Duration::from_secs(cooldown_secs()));
+    }
+}
+
+fn clear_cooldown(name: &'static str) {
+    if let Ok(mut guard) = cooldowns().lock() {
+        guard.remove(name);
+    }
+}
+
+/// True when a provider error looks like throttling or a bot challenge, in
+/// which case the provider is put on cooldown instead of being hammered.
+fn is_block_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "429",
+        "challenge",
+        "anomaly",
+        "captcha",
+        "blocked",
+        "http 202",
+        "unusual traffic",
+        "too many requests",
+        "forbidden",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+async fn run_provider<F, Fut>(
+    name: &'static str,
+    provider: SearchProvider,
+    limit: u8,
+    budget: &BudgetManager,
+    clean_query: &str,
+    call: F,
+) -> Option<anyhow::Result<Vec<SearchResult>>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<SearchResult>>>,
+{
+    if let Some(remaining) = cooldown_remaining(name) {
+        tracing::info!(
+            "Search provider {} is on cooldown for {}s; skipping",
+            name,
+            remaining.as_secs()
+        );
+        return None;
+    }
+    if !budget.try_consume(provider, limit) {
+        tracing::warn!("Search provider {} budget limit reached. Skipping.", name);
+        return None;
+    }
+    let res = call().await;
+    report_provider(name, clean_query, &res);
+    match &res {
+        Ok(found) if !found.is_empty() => clear_cooldown(name),
+        Err(e) if is_block_error(&e.to_string()) => mark_cooldown(name),
+        _ => {}
+    }
+    Some(res)
+}
+
+// --- Short-lived in-memory result cache --------------------------------------
+
+struct CacheEntry {
+    at: Instant,
+    value: Vec<SearchResult>,
+}
+
+fn cache_ttl_secs() -> u64 {
+    std::env::var("SEARCH_CACHE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CACHE_TTL_SECS)
+        .clamp(0, 3600)
+}
+
+fn cache_store() -> &'static Mutex<HashMap<String, CacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_get(key: &str) -> Option<Vec<SearchResult>> {
+    let ttl = cache_ttl_secs();
+    if ttl == 0 {
+        return None;
+    }
+    let mut guard = cache_store().lock().ok()?;
+    let entry = guard.get(key)?;
+    if entry.at.elapsed() < Duration::from_secs(ttl) {
+        Some(entry.value.clone())
+    } else {
+        guard.remove(key);
+        None
+    }
+}
+
+fn cache_put(key: String, value: &[SearchResult]) {
+    let ttl = cache_ttl_secs();
+    if ttl == 0 || value.is_empty() {
+        return;
+    }
+    let Ok(mut guard) = cache_store().lock() else {
+        return;
+    };
+    if guard.len() >= MAX_CACHE_ENTRIES {
+        let ttl = Duration::from_secs(ttl);
+        guard.retain(|_, entry| entry.at.elapsed() < ttl);
+        if guard.len() >= MAX_CACHE_ENTRIES {
+            guard.clear();
+        }
+    }
+    guard.insert(
+        key,
+        CacheEntry {
+            at: Instant::now(),
+            value: value.to_vec(),
+        },
+    );
 }
 
 /// Normalizes a URL into a dedupe key: lowercase scheme+host, no fragment,
@@ -180,6 +343,11 @@ pub async fn search_dispatch(
         };
     }
 
+    let cache_key = format!("{}|{}", query_lower, u8::from(wants_more));
+    if let Some(cached) = cache_get(&cache_key) {
+        return cached;
+    }
+
     let count = if wants_more { 8 } else { 5 };
     let max_results = if wants_more { 10 } else { 8 };
 
@@ -187,57 +355,112 @@ pub async fn search_dispatch(
     let exa_key = std::env::var("EXA_API_KEY").unwrap_or_default();
 
     // Primary providers run concurrently so latency is the slowest of them, not
-    // their sum. Every branch still consumes budget before issuing the call.
-    let brave_fut = async {
-        if !budget.try_consume(SearchProvider::Brave, BRAVE_MAX_CALLS) {
-            tracing::warn!("Search provider Brave budget limit reached. Skipping.");
-            return None::<anyhow::Result<Vec<SearchResult>>>;
-        }
-        let res = brave_search_html(client, clean_query, count).await;
-        report_provider("Brave", clean_query, &res);
-        Some(res)
-    };
-    let ddg_fut = async {
-        if !budget.try_consume(SearchProvider::DuckDuckGo, DUCKDUCKGO_MAX_CALLS) {
-            tracing::warn!("Search provider DuckDuckGo budget limit reached. Skipping.");
-            return None::<anyhow::Result<Vec<SearchResult>>>;
-        }
-        let res = duckduckgo_html_search(client, clean_query, count).await;
-        report_provider("DuckDuckGo", clean_query, &res);
-        Some(res)
-    };
+    // their sum. Every branch still consumes budget and honors cooldowns.
+    let brave_fut = run_provider(
+        "Brave",
+        SearchProvider::Brave,
+        BRAVE_MAX_CALLS,
+        budget,
+        clean_query,
+        || brave_search_html(client, clean_query, count),
+    );
+    let ddg_fut = run_provider(
+        "DuckDuckGo",
+        SearchProvider::DuckDuckGo,
+        DUCKDUCKGO_MAX_CALLS,
+        budget,
+        clean_query,
+        || duckduckgo_html_search(client, clean_query, count),
+    );
+    let bing_fut = run_provider(
+        "Bing",
+        SearchProvider::Bing,
+        BING_MAX_CALLS,
+        budget,
+        clean_query,
+        || bing_rss_search(client, clean_query, count),
+    );
+    let bing_news_fut = run_provider(
+        "BingNews",
+        SearchProvider::BingNews,
+        BING_NEWS_MAX_CALLS,
+        budget,
+        clean_query,
+        || bing_news_rss_search(client, clean_query, count),
+    );
+    let google_news_fut = run_provider(
+        "GoogleNews",
+        SearchProvider::GoogleNews,
+        GOOGLE_NEWS_MAX_CALLS,
+        budget,
+        clean_query,
+        || google_news_rss_search(client, clean_query, count),
+    );
+    let jina_ddg_fut = run_provider(
+        "JinaDdg",
+        SearchProvider::JinaDdg,
+        JINA_DDG_MAX_CALLS,
+        budget,
+        clean_query,
+        || jina_ddg_search(client, clean_query, count),
+    );
     let tavily_fut = async {
         if tavily_key.is_empty() {
-            return None::<anyhow::Result<Vec<SearchResult>>>;
-        }
-        if !budget.try_consume(SearchProvider::Tavily, TAVILY_MAX_CALLS) {
-            tracing::warn!("Search provider Tavily budget limit reached. Skipping.");
             return None;
         }
-        let res = tavily_search(client, &tavily_key, clean_query, count).await;
-        report_provider("Tavily", clean_query, &res);
-        Some(res)
+        run_provider(
+            "Tavily",
+            SearchProvider::Tavily,
+            TAVILY_MAX_CALLS,
+            budget,
+            clean_query,
+            || tavily_search(client, &tavily_key, clean_query, count),
+        )
+        .await
     };
     let exa_fut = async {
         if exa_key.is_empty() {
-            return None::<anyhow::Result<Vec<SearchResult>>>;
-        }
-        if !budget.try_consume(SearchProvider::Exa, EXA_MAX_CALLS) {
-            tracing::warn!("Search provider Exa budget limit reached. Skipping.");
             return None;
         }
-        let res = exa_search(client, &exa_key, clean_query, count).await;
-        report_provider("Exa", clean_query, &res);
-        Some(res)
+        run_provider(
+            "Exa",
+            SearchProvider::Exa,
+            EXA_MAX_CALLS,
+            budget,
+            clean_query,
+            || exa_search(client, &exa_key, clean_query, count),
+        )
+        .await
     };
 
-    let (brave_res, ddg_res, tavily_res, exa_res) =
-        tokio::join!(brave_fut, ddg_fut, tavily_fut, exa_fut);
+    let (
+        brave_res,
+        ddg_res,
+        bing_res,
+        bing_news_res,
+        google_news_res,
+        jina_ddg_res,
+        tavily_res,
+        exa_res,
+    ) = tokio::join!(
+        brave_fut,
+        ddg_fut,
+        bing_fut,
+        bing_news_fut,
+        google_news_fut,
+        jina_ddg_fut,
+        tavily_fut,
+        exa_fut
+    );
 
     let mut batches: Vec<Vec<SearchResult>> = Vec::new();
-    let primary: [(&str, Option<anyhow::Result<Vec<SearchResult>>>); 4] = [
+    let primary: [(&str, Option<anyhow::Result<Vec<SearchResult>>>); 8] = [
         ("Brave", brave_res),
         ("DuckDuckGo", ddg_res),
+        ("Bing", bing_res),
+        ("BingNews", bing_news_res),
+        ("GoogleNews", google_news_res),
+        ("JinaDdg", jina_ddg_res),
         ("Tavily", tavily_res),
         ("Exa", exa_res),
     ];
@@ -256,31 +479,22 @@ pub async fn search_dispatch(
 
     let mut results = merge_search_results(&batches, max_results);
 
-    // Fallback chain — pay for extra providers only when the primaries are thin.
-    if results.len() < 5 {
-        if budget.try_consume(SearchProvider::Bing, BING_MAX_CALLS) {
-            let res = bing_rss_search(client, clean_query, count).await;
-            report_provider("Bing", clean_query, &res);
-            match res {
-                Ok(found) => {
-                    let found = keep_non_ru(found);
-                    if !found.is_empty() {
-                        batches.push(found);
-                        results = merge_search_results(&batches, max_results);
-                    }
-                }
-                Err(e) => tracing::warn!("Search provider Bing failed: {:?}", e),
-            }
-        } else {
-            tracing::warn!("Search provider Bing budget limit reached. Skipping.");
-        }
-    }
-
-    if results.len() < 5 {
-        if budget.try_consume(SearchProvider::Local, LOCAL_MAX_CALLS) {
-            let local_count = if wants_more { 10 } else { 5 };
-            let res = local_search(client, clean_query, local_count).await;
-            report_provider("Local", clean_query, &res);
+    // Thin-result fallback: pay for the local aggregator only when the primary
+    // providers came back nearly empty.
+    if results.len() < 3 {
+        if let Some(res) = run_provider(
+            "Local",
+            SearchProvider::Local,
+            LOCAL_MAX_CALLS,
+            budget,
+            clean_query,
+            || {
+                let local_count = if wants_more { 10 } else { 5 };
+                local_search(client, clean_query, local_count)
+            },
+        )
+        .await
+        {
             match res {
                 Ok(found) => {
                     if !found.is_empty() {
@@ -290,9 +504,11 @@ pub async fn search_dispatch(
                 }
                 Err(e) => tracing::warn!("Search provider Local failed: {:?}", e),
             }
-        } else {
-            tracing::warn!("Search provider Local budget limit reached. Skipping.");
         }
+    }
+
+    if !results.is_empty() {
+        cache_put(cache_key, &results);
     }
 
     if results.len() < 5 {
@@ -378,5 +594,14 @@ mod tests {
         assert!(wants_more_results("detailed comparison"));
         assert!(wants_more_results("подробный анализ"));
         assert!(!wants_more_results("btc price"));
+    }
+
+    #[test]
+    fn is_block_error_detects_throttling_and_challenges() {
+        assert!(is_block_error("Brave HTTP 429 Too Many Requests"));
+        assert!(is_block_error("DuckDuckGo returned a bot challenge"));
+        assert!(is_block_error("BingNews HTTP 202"));
+        assert!(is_block_error("HTTP 403 Forbidden"));
+        assert!(!is_block_error("error sending request for url"));
     }
 }

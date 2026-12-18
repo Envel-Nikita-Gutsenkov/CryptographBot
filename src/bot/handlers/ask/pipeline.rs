@@ -380,7 +380,7 @@ pub async fn execute_ask_pipeline(
         if let Some(tx) = progress_tx.as_ref() {
             let _ = tx.send("\u{1f916} Agent research: deciding what to look up…".to_string());
         }
-        agent_outcome = super::agent::run_agent_research(
+        let research = super::agent::run_agent_research(
             &client,
             &cmc,
             question,
@@ -390,6 +390,16 @@ pub async fn execute_ask_pipeline(
             &remaining,
         )
         .await;
+        // Even when the agent ran out of time before writing an answer, keep the
+        // observations it already fetched so the fallback model isn't blind
+        // (`web=0` used to happen after a late agent timeout).
+        if !research.transcript.trim().is_empty() {
+            web_search_context = format!(
+                "AGENT RESEARCH NOTES (web/quote observations gathered this run; partial — agent did not finish):\n{}",
+                research.transcript
+            );
+        }
+        agent_outcome = research.outcome;
     }
 
     // Legacy cheap planner + summarizer flow: only when the agent did not run.

@@ -227,35 +227,92 @@ pub(crate) async fn build_market_data(
                     }
                     let holdings_by_sym = p.holdings_by_symbol();
                     let mut lines = Vec::new();
+                    let mut total_val = 0.0f64;
+                    let mut covered_cost = 0.0f64;
+                    let mut unpriced: Vec<String> = Vec::new();
                     for (sym, amt) in &holdings_by_sym {
-                        let Some(q) =
-                            quotes.iter().find(|q| q.symbol.eq_ignore_ascii_case(sym))
-                        else {
+                        let avg = p.avg_buy_price(sym).unwrap_or(0.0);
+                        let price_opt = quotes
+                            .iter()
+                            .find(|q| q.symbol.eq_ignore_ascii_case(sym))
+                            .map(|q| q.price_usd)
+                            .filter(|price| *price > 0.0);
+                        let Some(price) = price_opt else {
+                            unpriced.push(sym.clone());
+                            lines.push(format!(
+                                "• {sym}: {amt:.6} @ avg ${} → no live quote (excluded from totals)",
+                                crate::format::format_thousands(avg, 2),
+                            ));
                             continue;
                         };
-                        let Some(avg) = p.avg_buy_price(sym) else {
-                            continue;
+                        let cost = avg * amt;
+                        total_val += price * amt;
+                        covered_cost += cost;
+                        let pnl_usd = (price - avg) * amt;
+                        let mut pnl_pct = if avg > 0.0 {
+                            (price - avg) / avg * 100.0
+                        } else {
+                            0.0
                         };
-                        if avg <= 0.0 {
-                            continue;
+                        if pnl_pct.abs() < 0.05 {
+                            pnl_pct = 0.0;
                         }
-                        let pnl_pct = (q.price_usd - avg) / avg * 100.0;
-                        let pnl_usd = (q.price_usd - avg) * amt;
+                        let label = if avg <= 0.0 {
+                            "NO AVG"
+                        } else if pnl_pct < -0.05 {
+                            "BELOW"
+                        } else if pnl_pct > 0.05 {
+                            "ABOVE"
+                        } else {
+                            "AT"
+                        };
                         lines.push(format!(
-                            "• {sym}: {amt:.6} @ avg ${} → now ${} ({:+.1}%) | unrealized {:+.2} USD",
+                            "• {sym}: {amt:.6} @ avg ${} → now ${} ({:+.1}%) | unrealized {:+.2} USD | vs avg: {}",
                             crate::format::format_thousands(avg, 2),
-                            crate::format::format_thousands(q.price_usd, 2),
-                            pnl_pct, pnl_usd
+                            crate::format::format_thousands(price, 2),
+                            pnl_pct, pnl_usd, label
                         ));
                     }
                     if lines.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "PORTFOLIO P&L (live quotes vs avg buy):\n{}",
-                            lines.join("\n")
-                        )
+                        return String::new();
                     }
+                    // Net P&L is measured against the priced cost basis only, so
+                    // a missing quote can never masquerade as a loss (same rule
+                    // as /portfolio). The model copies these numbers verbatim
+                    // instead of summing per-asset P&L itself (it once reported
+                    // "+332 USD" while /portfolio showed -265 USD).
+                    let net_pnl = total_val - covered_cost;
+                    let mut net_pct = if covered_cost > 0.0 {
+                        net_pnl / covered_cost * 100.0
+                    } else {
+                        0.0
+                    };
+                    if net_pct.abs() < 0.005 {
+                        net_pct = 0.0;
+                    }
+                    let verdict = if net_pnl < -0.005 {
+                        "NET LOSS (portfolio is DOWN)"
+                    } else if net_pnl > 0.005 {
+                        "NET GAIN (portfolio is UP)"
+                    } else {
+                        "BREAKEVEN"
+                    };
+                    let mut block = format!(
+                        "PORTFOLIO P&L (live quotes vs avg buy):\n{}\n\nPORTFOLIO TOTAL (deterministic, computed from live quotes — use verbatim):\n• Total value: {} USD | Cost basis: {} USD | Net unrealized P&L: {:+.2} USD ({:+.2}%)\n• Verdict: {}\n",
+                        lines.join("\n"),
+                        crate::format::format_thousands(total_val, 2),
+                        crate::format::format_thousands(covered_cost, 2),
+                        net_pnl,
+                        net_pct,
+                        verdict
+                    );
+                    if !unpriced.is_empty() {
+                        block.push_str(&format!(
+                            "• No live quote (excluded from totals): {}\n",
+                            unpriced.join(", ")
+                        ));
+                    }
+                    block
                 }),
                 Err(_) => String::new(),
             };

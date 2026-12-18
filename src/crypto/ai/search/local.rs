@@ -235,7 +235,7 @@ pub async fn crypto_rss_search(
 /// DuckDuckGo HTML search fetched through Jina Reader
 /// (`https://r.jina.ai/https://html.duckduckgo.com/html/?q=...`). Jina fetches
 /// server-side and returns clean markdown, bypassing DDG's captcha.
-async fn jina_ddg_search(
+pub(crate) async fn jina_ddg_search(
     client: &Client,
     query: &str,
     max_results: usize,
@@ -247,7 +247,7 @@ async fn jina_ddg_search(
     );
     let resp = client
         .get(&url)
-        .timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(10))
         .send()
         .await?;
     if !resp.status().is_success() {
